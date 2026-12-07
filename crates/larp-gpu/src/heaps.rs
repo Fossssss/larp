@@ -56,10 +56,11 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
 
-/// A heap's default size, low-VRAM card-heap size, and the largest buffer cut
-/// from one (larger ones are committed, as before).
+/// A heap's default size, low-VRAM card-heap size, low-RAM PC-heap size, and
+/// the largest buffer cut from one (larger ones are committed, as before).
 const HEAP: u64 = 128 << 20;
 const LOW_VRAM_CARD_HEAP: u64 = 64 << 20;
+const LOW_RAM_PC_HEAP: u64 = 64 << 20;
 const MOST: u64 = 32 << 20;
 
 #[inline]
@@ -69,6 +70,36 @@ const fn heap_size_for(kind: Kind, physical: u64) -> u64 {
     } else {
         HEAP
     }
+}
+
+/// Heap block size taking both GPU VRAM and installed host RAM into account:
+/// - `Kind::Card` uses 64 MiB on < 10 GiB GPUs (reduces VRAM tail/spare overhead).
+/// - PC-memory heaps (`Upload`, `ReadBack`, `Shared`) use 64 MiB (still 2x `MOST`)
+///   on <= 16 GiB RAM hosts so the 1-spare-per-kind retention and tail slack cut
+///   in half (~256–384 MiB lower RAM commit).
+#[inline]
+const fn heap_size_for_system(kind: Kind, physical_vram: u64, ram_gib: Option<u64>) -> u64 {
+    match kind {
+        Kind::Card => heap_size_for(kind, physical_vram),
+        Kind::Upload | Kind::ReadBack | Kind::Shared => match ram_gib {
+            Some(gb) if gb <= 16 => LOW_RAM_PC_HEAP,
+            _ => HEAP,
+        },
+    }
+}
+
+fn host_ram_gib() -> Option<u64> {
+    static RAM: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *RAM.get_or_init(|| {
+        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        let mut mem = MEMORYSTATUSEX {
+            dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+            ..unsafe { std::mem::zeroed() }
+        };
+        // SAFETY: `dwLength` is initialized to the struct's exact size.
+        (unsafe { GlobalMemoryStatusEx(&mut mem) } != 0 && mem.ullTotalPhys > 0)
+            .then_some(mem.ullTotalPhys >> 30)
+    })
 }
 
 fn card_physical_vram() -> u64 {
@@ -191,7 +222,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         }
     }
     let physical = if kind == Kind::Card { card_physical_vram() } else { 0 };
-    let heap_bytes = heap_size_for(kind, physical);
+    let heap_bytes = heap_size_for_system(kind, physical, host_ram_gib());
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: heap_bytes,
         Properties: match kind {
@@ -493,7 +524,9 @@ pub(crate) fn counts() -> [u64; 5] {
 
 #[cfg(test)]
 mod tests {
-    use super::{HEAP, Kind, LOW_VRAM_CARD_HEAP, MOST, heap_size_for};
+    use super::{
+        HEAP, Kind, LOW_RAM_PC_HEAP, LOW_VRAM_CARD_HEAP, MOST, heap_size_for, heap_size_for_system,
+    };
 
     #[test]
     fn card_heaps_shrink_on_low_vram_cards_while_other_kinds_stay_unchanged() {
@@ -506,5 +539,19 @@ mod tests {
         assert_eq!(heap_size_for(Kind::Upload, 6 << 30), HEAP);
         assert_eq!(heap_size_for(Kind::ReadBack, 6 << 30), HEAP);
         assert_eq!(heap_size_for(Kind::Shared, 6 << 30), HEAP);
+    }
+
+    #[test]
+    fn pc_heaps_shrink_on_16gb_ram_hosts() {
+        assert!(LOW_RAM_PC_HEAP >= MOST * 2);
+        for kind in [Kind::Upload, Kind::ReadBack, Kind::Shared] {
+            assert_eq!(heap_size_for_system(kind, 8 << 30, Some(15)), LOW_RAM_PC_HEAP);
+            assert_eq!(heap_size_for_system(kind, 8 << 30, Some(16)), LOW_RAM_PC_HEAP);
+            assert_eq!(heap_size_for_system(kind, 8 << 30, Some(24)), HEAP);
+            assert_eq!(heap_size_for_system(kind, 8 << 30, Some(31)), HEAP);
+            assert_eq!(heap_size_for_system(kind, 8 << 30, None), HEAP);
+        }
+        assert_eq!(heap_size_for_system(Kind::Card, 8 << 30, Some(15)), LOW_VRAM_CARD_HEAP);
+        assert_eq!(heap_size_for_system(Kind::Card, 12 << 30, Some(15)), HEAP);
     }
 }

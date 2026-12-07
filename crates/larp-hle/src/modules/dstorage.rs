@@ -241,9 +241,23 @@ fn staging_override() -> Option<u64> {
     })
 }
 
+/// Default staging window floor on >= 8-thread hosts so two-stage zlib+BCPack
+/// requests (which charge both `source_size` and `intermediate_size`) do not
+/// fill the 32 MiB console default with 2–3 large chunks during rapid scene switches.
+const STAGING_MULTI_CORE_FLOOR: u64 = 64 << 20;
+
+const fn default_staging_for(requested: u64, parallelism: usize) -> u64 {
+    if parallelism >= 8 && requested < STAGING_MULTI_CORE_FLOOR {
+        STAGING_MULTI_CORE_FLOOR
+    } else {
+        requested
+    }
+}
+
 /// The title asks for 32 MiB and stops if this fails.
 extern "system" fn set_staging_buffer_size(_: Factory, size: u32) -> HRESULT {
-    let effective = staging_override().unwrap_or_else(|| u64::from(size));
+    let parallelism = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let effective = staging_override().unwrap_or_else(|| default_staging_for(u64::from(size), parallelism));
     tracing::debug!(requested = size, effective, "dstorage: staging buffer size");
     if let Some(scheduler) = scheduler() {
         scheduler.lock().staging = effective;
@@ -463,7 +477,6 @@ fn total_ram_gib() -> Option<u64> {
 /// `DARNER_DSTORAGE_WORKERS` stays uncapped by RAM (`clamp(1, 64)`).
 fn memory_cap(ram_gib: Option<u64>) -> usize {
     match ram_gib {
-        Some(gb) if gb <= 16 => 4,
         Some(gb) if gb <= 24 => 6,
         Some(gb) if gb <= 32 => 12,
         Some(gb) if gb <= 64 => 16,
@@ -490,7 +503,10 @@ fn scheduler() -> Option<&'static Scheduler> {
                     next_id: 0,
                     next_seq: 0,
                     staged: 0,
-                    staging: staging_override().unwrap_or(STAGING),
+                    staging: staging_override().unwrap_or_else(|| {
+                        let parallelism = std::thread::available_parallelism().map_or(4, |n| n.get());
+                        default_staging_for(STAGING, parallelism)
+                    }),
                     starved: false,
                     blocked: None,
                     clock: [0; 3],
@@ -1456,8 +1472,8 @@ mod queue_tests {
 
     #[test]
     fn dstorage_workers_are_capped_by_installed_memory() {
-        assert_eq!(dstorage_workers_for(Some(15), 16), 4);
-        assert_eq!(dstorage_workers_for(Some(16), 16), 4);
+        assert_eq!(dstorage_workers_for(Some(15), 16), 6);
+        assert_eq!(dstorage_workers_for(Some(16), 16), 6);
         assert_eq!(dstorage_workers_for(Some(17), 16), 6);
         assert_eq!(dstorage_workers_for(Some(23), 16), 6);
         assert_eq!(dstorage_workers_for(Some(24), 16), 6);
@@ -1472,6 +1488,10 @@ mod queue_tests {
         assert_eq!(dstorage_workers_for(None, 12), 8);
         assert_eq!(dstorage_workers_for(Some(32), 4), 4);
         assert_eq!(dstorage_workers_for(Some(16), 0), 1);
+
+        assert_eq!(default_staging_for(STAGING, 4), STAGING);
+        assert_eq!(default_staging_for(STAGING, 8), STAGING_MULTI_CORE_FLOOR);
+        assert_eq!(default_staging_for(128 << 20, 16), 128 << 20);
     }
 
     fn test_lanes(staging: u64) -> Lanes {

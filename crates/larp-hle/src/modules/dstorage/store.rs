@@ -57,8 +57,24 @@ const INDEX_RECORD: usize = KEY + 8 + 4 + 4 + 4 + 4;
 const RECORD_MAGIC: u32 = u32::from_le_bytes(*b"LDSR");
 /// Magic, path length, key.
 const RECORD_HEAD: usize = 4 + 4 + KEY;
-/// Decoded bytes waiting for the writer.
+/// Decoded bytes waiting for the writer (scaled down on <= 24 GiB RAM hosts
+/// so rapid scene switches do not pile up 256 MiB bursts in RAM or on slow disks).
 const QUEUE_BYTES: u64 = 256 << 20;
+const QUEUE_BYTES_16GB: u64 = 64 << 20;
+const QUEUE_BYTES_24GB: u64 = 128 << 20;
+
+const fn queue_bytes_for(ram_gib: Option<u64>) -> u64 {
+    match ram_gib {
+        Some(gb) if gb <= 16 => QUEUE_BYTES_16GB,
+        Some(gb) if gb <= 24 => QUEUE_BYTES_24GB,
+        _ => QUEUE_BYTES,
+    }
+}
+
+fn queue_bytes_limit() -> u64 {
+    static LIMIT: OnceLock<u64> = OnceLock::new();
+    *LIMIT.get_or_init(|| queue_bytes_for(super::total_ram_gib()))
+}
 const DEFAULT_CAP_GB: u64 = 256;
 /// Largest thread-local read/write scratch buffer retained between requests.
 const SCRATCH_RETAIN_CAP: usize = 8 << 20;
@@ -734,7 +750,7 @@ impl Wanted<'_> {
             return None;
         }
         let n = bytes.len() as u64;
-        if PENDING.fetch_add(n, Relaxed) + n > QUEUE_BYTES {
+        if PENDING.fetch_add(n, Relaxed) + n > queue_bytes_limit() {
             PENDING.fetch_sub(n, Relaxed);
             DROPPED.fetch_add(1, Relaxed);
             return None;

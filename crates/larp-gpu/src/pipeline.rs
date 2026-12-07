@@ -61,9 +61,9 @@ pub(crate) struct Shader {
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
     container: Vec<u8>,
-    translated: OnceLock<Option<Translated>>,
+    translated: Mutex<Option<Option<Arc<Translated>>>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
-    quad: OnceLock<Option<Translated>>,
+    quad: Mutex<Option<Option<Arc<Translated>>>>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -110,8 +110,8 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
                 container: bytes.to_vec(),
-                translated: OnceLock::new(),
-                quad: OnceLock::new(),
+                translated: Mutex::new(None),
+                quad: Mutex::new(None),
             })
         })
         .clone()
@@ -137,10 +137,55 @@ pub(crate) struct Translated {
     pub(crate) replaced: bool,
 }
 
+impl Translated {
+    /// Returns a copy of this translation's draw-time metadata without the
+    /// DXIL bytecode buffer (`host.dxil`), which is only needed during D3D12
+    /// pipeline creation and never read during draw recording.
+    pub(crate) fn without_dxil(&self) -> Arc<Translated> {
+        let mut host = self.host.clone();
+        host.dxil = Vec::new();
+        Arc::new(Translated {
+            host,
+            used: self.used.clone(),
+            stores: self.stores,
+            stores_by_address: self.stores_by_address,
+            stores_images: self.stores_images,
+            threads: self.threads,
+            replaced: self.replaced,
+        })
+    }
+}
+
+/// Releases cached shader translations (including their translated DXIL
+/// bytecode) from the global shader table once startup pipeline warmup ends.
+///
+/// Every already-built `HostPipeline` owns its own DXIL-free draw metadata
+/// (`Translated::without_dxil`), and any cold pipeline drawn later reloads its
+/// shader from the on-disk shader cache (`crate::shader_cache`). Returns
+/// `(entries_cleared, dxil_bytes_freed)`.
+pub(crate) fn purge_warmup_translations() -> (usize, u64) {
+    let shaders: Vec<Arc<Shader>> = {
+        let guard = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
+        guard.as_ref().map(|m| m.values().cloned().collect()).unwrap_or_default()
+    };
+    let mut cleared = 0usize;
+    let mut dxil_bytes = 0u64;
+    for shader in shaders {
+        for cell in [&shader.translated, &shader.quad] {
+            let dropped = cell.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(Some(t)) = dropped {
+                cleared += 1;
+                dxil_bytes += t.host.dxil.len() as u64;
+            }
+        }
+    }
+    (cleared, dxil_bytes)
+}
+
 impl Shader {
     /// The translation, made on first use; a shader that does not
     /// translate is logged once.
-    pub(crate) fn translated(&self) -> Option<&Translated> {
+    pub(crate) fn translated(&self) -> Option<Arc<Translated>> {
         timed(
             &self.translated,
             || {
@@ -262,7 +307,7 @@ impl Shader {
     /// a program that does not translate, and for one whose code is a
     /// replacement's (a replacement has no variant): its draws with a quad
     /// sample mask are drawn whole. Each is said once.
-    pub(crate) fn quad_translated(&self) -> Option<&Translated> {
+    pub(crate) fn quad_translated(&self) -> Option<Arc<Translated>> {
         timed(
             &self.quad,
             || {
@@ -317,19 +362,26 @@ pub(crate) static TRANSLATION_NS: [std::sync::atomic::AtomicU64; 2] =
 
 /// `cell`'s translation, made by `init` on first use, its time counted in
 /// [`TRANSLATION_NS`] unless it was there already.
-fn timed(cell: &OnceLock<Option<Translated>>, init: impl FnOnce() -> Option<Translated>) -> Option<&Translated> {
-    if let Some(t) = cell.get() {
-        return t.as_ref();
+fn timed(
+    cell: &Mutex<Option<Option<Arc<Translated>>>>,
+    init: impl FnOnce() -> Option<Translated>,
+) -> Option<Arc<Translated>> {
+    if let Some(cached) = cell.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        return cached.clone();
     }
     let began = std::time::Instant::now();
-    let mut made_here = false;
-    let t = cell.get_or_init(|| {
-        made_here = true;
-        init()
-    });
+    let made = init().map(Arc::new);
+    let mut guard = cell.lock().unwrap_or_else(|e| e.into_inner());
+    let (made_here, result) = if let Some(existing) = guard.as_ref() {
+        (false, existing.clone())
+    } else {
+        *guard = Some(made.clone());
+        (true, made)
+    };
+    drop(guard);
     let ns = u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX);
     TRANSLATION_NS[usize::from(!made_here)].fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
-    t.as_ref()
+    result
 }
 
 /// Whether the console depth-tests the pixel program of `container` before it
@@ -363,8 +415,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
             return None;
         }
     };
-    let translated = OnceLock::new();
-    let _ = translated.set(Some(Translated {
+    let translated = Mutex::new(Some(Some(Arc::new(Translated {
         host,
         used: Vec::new(),
         stores: false,
@@ -372,14 +423,14 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         stores_images: false,
         threads: None,
         replaced: false,
-    }));
+    }))));
     Some(Arc::new(Shader {
         stage: "pixel",
         // (not a program's hash: nothing is found by it)
         hash: format!("{}-quad-mask", first.hash),
         container: Vec::new(),
         translated,
-        quad: OnceLock::new(),
+        quad: Mutex::new(None),
     }))
 }
 

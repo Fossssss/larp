@@ -364,8 +364,10 @@ static KEEP_GRAPHICS_PIPELINES: OnceLock<bool> = OnceLock::new();
 const STARTUP_COMMIT_HEADROOM_BYTES: u64 = 64 << 30;
 const LOW_COMMIT_HEADROOM_BYTES: u64 = 8 << 30;
 /// Stop retaining additional previously-drawn graphics pipelines once Windows
-/// commit headroom drops below 4 GiB so 16-32 GiB PCs cannot OOM.
+/// commit headroom drops below 4 GiB or available physical RAM drops below
+/// 3 GiB so 16-32 GiB PCs cannot OOM or thrash their pagefile.
 const DRAWN_LOW_COMMIT_HEADROOM_BYTES: u64 = 4 << 30;
+const DRAWN_LOW_PHYS_HEADROOM_BYTES: u64 = 3 << 30;
 const DRAWN_COMMIT_CHECK_STRIDE: u64 = 64;
 const COMMIT_SAMPLE_INTERVAL: Duration = Duration::from_secs(30);
 
@@ -378,13 +380,34 @@ fn parse_keep_drawn_pipelines(value: Option<&str>) -> bool {
     })
 }
 
+/// Resolves `LARP_KEEP_DRAWN_PIPELINES` taking installed physical RAM into
+/// account: explicit values always win, while unset defaults to `false` on
+/// <= 16 GiB RAM hosts (where pre-retaining thousands of historical graphics
+/// PSOs costs ~1+ GiB of RAM and accelerates pagefile thrashing) and `true`
+/// on hosts with more RAM.
+fn keep_drawn_for_host(value: Option<&str>, ram_gib: Option<u64>) -> bool {
+    match value.map(str::trim) {
+        Some(v) if !v.is_empty() => parse_keep_drawn_pipelines(Some(v)),
+        _ => !ram_gib.is_some_and(|gb| gb <= 16),
+    }
+}
+
 fn keep_drawn_pipelines_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
         // The same reading as the preload run's own check (`preload_asked`),
         // so `LARP_PRELOAD=0 ` (cmd keeps the space) is a normal run here too.
         let preload = preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref());
-        !preload && parse_keep_drawn_pipelines(std::env::var("LARP_KEEP_DRAWN_PIPELINES").ok().as_deref())
+        let env_val = std::env::var("LARP_KEEP_DRAWN_PIPELINES").ok();
+        let ram_gib = total_ram_gib();
+        let keep = !preload && keep_drawn_for_host(env_val.as_deref(), ram_gib);
+        if !preload && env_val.as_deref().map(str::trim).is_none_or(str::is_empty) && !keep {
+            tracing::info!(
+                ram_gib = ?ram_gib,
+                "pipelines: startup drawn-pipeline retention disabled by default on <= 16 GiB RAM host to reduce RAM/pagefile pressure (set LARP_KEEP_DRAWN_PIPELINES=1 to enable)"
+            );
+        }
+        keep
     })
 }
 
@@ -392,21 +415,43 @@ fn drawn_commit_headroom_low(headroom_bytes: u64) -> bool {
     headroom_bytes < DRAWN_LOW_COMMIT_HEADROOM_BYTES
 }
 
+fn drawn_phys_headroom_low(avail_phys_bytes: u64) -> bool {
+    avail_phys_bytes < DRAWN_LOW_PHYS_HEADROOM_BYTES
+}
+
+fn avail_phys_bytes() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut mem = MEMORYSTATUSEX {
+        dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+        ..unsafe { std::mem::zeroed() }
+    };
+    // SAFETY: `dwLength` is initialized to the struct's exact size.
+    if unsafe { GlobalMemoryStatusEx(&mut mem) } != 0 && mem.ullTotalPhys > 0 {
+        Some(mem.ullAvailPhys)
+    } else {
+        None
+    }
+}
+
 fn refresh_drawn_commit_guard() {
     if DRAWN_COMMIT_LOW.load(Ordering::Relaxed) {
         return;
     }
-    if let Some(commit) = SystemCommit::sample()
-        && drawn_commit_headroom_low(commit.headroom())
-    {
+    let commit = SystemCommit::sample();
+    let avail_phys = avail_phys_bytes();
+    let low_commit = commit.as_ref().is_some_and(|c| drawn_commit_headroom_low(c.headroom()));
+    let low_phys = avail_phys.is_some_and(drawn_phys_headroom_low);
+    if low_commit || low_phys {
         DRAWN_COMMIT_LOW.store(true, Ordering::Relaxed);
         if !DRAWN_COMMIT_WARNED.swap(true, Ordering::Relaxed) {
             tracing::warn!(
-                used_mib = commit.used >> 20,
-                limit_mib = commit.limit >> 20,
-                headroom_mib = commit.headroom() >> 20,
-                floor_mib = DRAWN_LOW_COMMIT_HEADROOM_BYTES >> 20,
-                "pipelines: Windows commit headroom fell below 4 GiB; pausing drawn-pipeline and quad mask variant retention to avoid OOM"
+                used_mib = ?commit.as_ref().map(|c| c.used >> 20),
+                limit_mib = ?commit.as_ref().map(|c| c.limit >> 20),
+                headroom_mib = ?commit.as_ref().map(|c| c.headroom() >> 20),
+                avail_phys_mib = ?avail_phys.map(|b| b >> 20),
+                commit_floor_mib = DRAWN_LOW_COMMIT_HEADROOM_BYTES >> 20,
+                phys_floor_mib = DRAWN_LOW_PHYS_HEADROOM_BYTES >> 20,
+                "pipelines: memory headroom fell below threshold; pausing drawn-pipeline and quad mask variant retention to avoid OOM/paging"
             );
         }
     }
@@ -1468,7 +1513,10 @@ fn progress() {
                         }
                         commit_warning_active = low;
                     }
-                    if keep_drawn_pipelines_enabled() && drawn_commit_headroom_low(commit.headroom()) {
+                    if keep_drawn_pipelines_enabled()
+                        && (drawn_commit_headroom_low(commit.headroom())
+                            || avail_phys_bytes().is_some_and(drawn_phys_headroom_low))
+                    {
                         refresh_drawn_commit_guard();
                     }
                 }
@@ -1485,12 +1533,15 @@ fn progress() {
                 if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
                     note_hold_ended();
                     HOLD.store(false, Ordering::Relaxed);
+                    let (purged_shaders, purged_dxil) = super::purge_warmup_translations();
                     tracing::info!(
                         made,
                         resident_graphics = KEPT_FOR_DRAWS.load(Ordering::Relaxed),
                         loaded_with_blob = super::blobs::LOADED.load(Ordering::Relaxed),
                         skipped_with_blob = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
                         created_without_blob = super::blobs::MADE.load(Ordering::Relaxed),
+                        purged_shaders,
+                        purged_dxil_mb = purged_dxil >> 20,
                         "pipelines: every queued one is made, the title gets its input"
                     );
                     if preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref()) {
@@ -2200,8 +2251,8 @@ mod tests {
             stage,
             hash: name.to_owned(),
             container: Default::default(),
-            translated: OnceLock::new(),
-            quad: OnceLock::new(),
+            translated: Mutex::new(None),
+            quad: Mutex::new(None),
         });
         Arc::new(Pending::new(vec![shader], None))
     }
@@ -2305,6 +2356,19 @@ mod tests {
         assert!(drawn_commit_headroom_low(DRAWN_LOW_COMMIT_HEADROOM_BYTES - 1));
         assert!(!drawn_commit_headroom_low(DRAWN_LOW_COMMIT_HEADROOM_BYTES));
         assert!(!drawn_commit_headroom_low(16 << 30));
+
+        assert!(drawn_phys_headroom_low(DRAWN_LOW_PHYS_HEADROOM_BYTES - 1));
+        assert!(!drawn_phys_headroom_low(DRAWN_LOW_PHYS_HEADROOM_BYTES));
+
+        // Unset disables startup drawn-pipeline retention on <= 16 GiB RAM hosts
+        // to avoid pushing them into pagefile thrashing, while explicit opt-in wins.
+        assert!(!keep_drawn_for_host(None, Some(15)));
+        assert!(!keep_drawn_for_host(None, Some(16)));
+        assert!(keep_drawn_for_host(Some("1"), Some(15)));
+        assert!(keep_drawn_for_host(None, Some(24)));
+        assert!(keep_drawn_for_host(None, Some(31)));
+        assert!(keep_drawn_for_host(None, None));
+        assert!(!keep_drawn_for_host(Some("0"), Some(32)));
     }
 
     #[test]
