@@ -216,7 +216,7 @@ const AUTO_CHECK_EVERY: Duration = Duration::from_secs(2);
 /// jump straight from 0 to 2.
 const AUTO_ESCALATE_COOLDOWN: Duration = Duration::from_secs(6);
 /// Budget refusals within one check window that trigger an escalation.
-const AUTO_REFUSAL_THRESHOLD: u64 = 8;
+const AUTO_REFUSAL_THRESHOLD: u64 = 32;
 /// Consecutive over-target windows (3 × 2 s = 6 s) that trigger an escalation.
 const AUTO_OVER_WINDOWS: u32 = 3;
 /// Consecutive calm windows (15 × 2 s = 30 s) required before relaxing by 1 level.
