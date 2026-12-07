@@ -40,8 +40,8 @@
 //! What was given up is counted in every build and said with the account's
 //! line ([`line`]).
 
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::hostmem::Pool;
@@ -174,10 +174,255 @@ fn look() -> (Option<Figures>, u64) {
     PLACED_SINCE.store(0, Relaxed);
     (l.frame, l.at) = (frame, Some(Instant::now()));
     add(LOOKS, 1);
-    if l.figures.is_some_and(|f| f.used > f.target()) {
+    let over = l.figures.is_some_and(|f| f.used > f.target());
+    OVER_TARGET.store(over, Relaxed);
+    if over {
         add(LOOKS_OVER, 1);
     }
-    (l.figures, l.heaps)
+    let out = (l.figures, l.heaps);
+    drop(l);
+    if let Some(f) = out.0 {
+        maybe_update_auto_drop(f, host);
+    }
+    out
+}
+
+/// Whether the last frame's card-memory look was over [`Figures::target`].
+/// Lock-free so allocators (`crate::sparse`, `crate::heaps`) can query pressure
+/// under their own locks without risking lock-order inversions.
+#[inline]
+pub(crate) fn over_target() -> bool {
+    OVER_TARGET.load(Relaxed)
+}
+
+static OVER_TARGET: AtomicBool = AtomicBool::new(false);
+static PHYSICAL_VRAM: AtomicU64 = AtomicU64::new(0);
+static STREAM_REFUSALS: AtomicU64 = AtomicU64::new(0);
+static AUTO_TEXTURE_DROP: AtomicU64 = AtomicU64::new(0);
+
+/// Adapter physical-memory threshold below which automatic low-VRAM texture
+/// detail scaling is active (10 GiB, matching `crate::pager::auto_stream_budget`).
+const LOW_VRAM_PHYSICAL: u64 = 10 << 30;
+/// Process card-budget threshold below which automatic texture detail scaling
+/// also activates (covers `--card-budget` testing on large cards).
+const LOW_VRAM_BUDGET: u64 = 9 << 30;
+/// Adapter physical-memory threshold below which 1 level of texture detail
+/// drop is applied from startup (6 GiB cards).
+const ULTRA_LOW_VRAM_PHYSICAL: u64 = 7 << 30;
+
+/// Cadence of automatic texture-detail pressure checks.
+const AUTO_CHECK_EVERY: Duration = Duration::from_secs(2);
+/// Minimum wait between two escalations so a transient loading burst does not
+/// jump straight from 0 to 2.
+const AUTO_ESCALATE_COOLDOWN: Duration = Duration::from_secs(6);
+/// Budget refusals within one check window that trigger an escalation.
+const AUTO_REFUSAL_THRESHOLD: u64 = 32;
+/// Consecutive over-target windows (3 × 2 s = 6 s) that trigger an escalation.
+const AUTO_OVER_WINDOWS: u32 = 3;
+/// Consecutive calm windows (15 × 2 s = 30 s) required before relaxing by 1 level.
+const AUTO_CALM_WINDOWS: u32 = 15;
+
+fn auto_flag_on(value: Option<&std::ffi::OsStr>) -> bool {
+    value
+        .and_then(|v| v.to_str())
+        .map(str::trim)
+        .is_none_or(|v| {
+            v != "0"
+                && !v.eq_ignore_ascii_case("off")
+                && !v.eq_ignore_ascii_case("false")
+                && !v.eq_ignore_ascii_case("no")
+        })
+}
+
+/// Whether automatic low-VRAM texture detail scaling is enabled
+/// (`LARP_AUTO_TEXTURE_DROP`, default on).
+#[inline]
+fn auto_texture_drop_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = auto_flag_on(std::env::var_os("LARP_AUTO_TEXTURE_DROP").as_deref());
+        tracing::info!(on, "card memory: automatic low-VRAM texture detail scaling (LARP_AUTO_TEXTURE_DROP)");
+        on
+    })
+}
+
+/// Baseline automatic texture-drop floor for a card of `physical` dedicated
+/// bytes (0 for unknown or ≥ 7 GiB cards; 1 for 6 GiB cards).
+const fn auto_drop_floor(physical: u64) -> u32 {
+    if physical > 0 && physical < ULTRA_LOW_VRAM_PHYSICAL { 1 } else { 0 }
+}
+
+/// Whether a card with `physical` dedicated bytes and `budget` process budget
+/// qualifies for automatic texture detail scaling.
+const fn is_low_vram_for_auto_drop(physical: u64, budget: u64) -> bool {
+    (physical > 0 && physical < LOW_VRAM_PHYSICAL) || (budget > 0 && budget < LOW_VRAM_BUDGET)
+}
+
+#[derive(Debug, Default)]
+struct AutoDrop {
+    level: u32,
+    over_streak: u32,
+    calm_streak: u32,
+    last_check: Option<Instant>,
+    last_change: Option<Instant>,
+}
+
+impl AutoDrop {
+    fn seed_floor(&mut self, floor: u32, now: Instant) -> bool {
+        if floor > self.level {
+            self.level = floor.min(MOST_TEXTURE_DROP);
+            self.last_change = Some(now);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Evaluates one check window. Returns `Some((new_level, reason))` if the
+    /// automatic drop level changed.
+    fn step(&mut self, now: Instant, f: Figures, physical: u64, refusals: u64) -> Option<(u32, &'static str)> {
+        if self.last_check.is_some_and(|t| now.saturating_duration_since(t) < AUTO_CHECK_EVERY) {
+            return None;
+        }
+        self.last_check = Some(now);
+
+        if !is_low_vram_for_auto_drop(physical, f.budget) {
+            self.over_streak = 0;
+            self.calm_streak = 0;
+            if self.level != 0 {
+                self.level = 0;
+                self.last_change = Some(now);
+                return Some((0, "sufficient card memory"));
+            }
+            return None;
+        }
+
+        let floor = auto_drop_floor(physical);
+        if self.level < floor {
+            self.level = floor;
+            self.over_streak = 0;
+            self.calm_streak = 0;
+            self.last_change = Some(now);
+            return Some((self.level, "6 GB card baseline"));
+        }
+
+        let target = f.target();
+        let over = f.used > target;
+        let calm_ceiling = target.saturating_sub(f.budget / 10);
+        let calm = refusals == 0 && f.used <= calm_ceiling;
+
+        if over {
+            self.over_streak = self.over_streak.saturating_add(1);
+        } else {
+            self.over_streak = 0;
+        }
+
+        if calm {
+            self.calm_streak = self.calm_streak.saturating_add(1);
+        } else {
+            self.calm_streak = 0;
+        }
+
+        let cooldown_ok = self.last_change.is_none_or(|t| now.saturating_duration_since(t) >= AUTO_ESCALATE_COOLDOWN);
+        if self.level < MOST_TEXTURE_DROP && cooldown_ok {
+            if refusals >= AUTO_REFUSAL_THRESHOLD {
+                self.level += 1;
+                self.over_streak = 0;
+                self.calm_streak = 0;
+                self.last_change = Some(now);
+                return Some((self.level, "stream pool budget refusals"));
+            }
+            if self.over_streak >= AUTO_OVER_WINDOWS {
+                self.level += 1;
+                self.over_streak = 0;
+                self.calm_streak = 0;
+                self.last_change = Some(now);
+                return Some((self.level, "sustained VRAM usage above target"));
+            }
+        }
+
+        if self.level > floor && self.calm_streak >= AUTO_CALM_WINDOWS {
+            self.level -= 1;
+            self.calm_streak = 0;
+            self.last_change = Some(now);
+            return Some((self.level, "sustained VRAM headroom"));
+        }
+
+        None
+    }
+}
+
+static AUTO_DROP: Mutex<AutoDrop> = Mutex::new(AutoDrop {
+    level: 0,
+    over_streak: 0,
+    calm_streak: 0,
+    last_check: None,
+    last_change: None,
+});
+
+/// Records a stream-pool budget refusal (`crate::pager`) so low-VRAM automatic
+/// texture detail scaling can react before models starve.
+#[inline]
+pub(crate) fn note_stream_refusal() {
+    STREAM_REFUSALS.fetch_add(1, Relaxed);
+}
+
+/// Seeds the initial automatic texture detail floor once the adapter's
+/// dedicated memory is known (`crate::pager::lower_budget`).
+pub(crate) fn init_low_vram_texture_drop(physical: u64) {
+    if physical != 0 {
+        PHYSICAL_VRAM.store(physical, Relaxed);
+    }
+    if !auto_texture_drop_enabled() {
+        return;
+    }
+    let floor = auto_drop_floor(physical);
+    if floor == 0 {
+        return;
+    }
+    let changed = {
+        let mut s = AUTO_DROP.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        s.seed_floor(floor, Instant::now())
+    };
+    if changed {
+        AUTO_TEXTURE_DROP.store(u64::from(floor), Relaxed);
+        tracing::info!(
+            "card memory: automatic texture detail started at {} level below the title's choice for {} MB card \
+             (LARP_AUTO_TEXTURE_DROP=0 to disable)",
+            floor,
+            physical >> 20
+        );
+    }
+}
+
+fn maybe_update_auto_drop(f: Figures, host: &crate::host::Host) {
+    if !auto_texture_drop_enabled() {
+        return;
+    }
+    let mut physical = PHYSICAL_VRAM.load(Relaxed);
+    if physical == 0 {
+        physical = host.adapter_memory();
+        if physical != 0 {
+            PHYSICAL_VRAM.store(physical, Relaxed);
+        }
+    }
+    let now = Instant::now();
+    let changed = {
+        let mut s = AUTO_DROP.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if s.last_check.is_some_and(|t| now.saturating_duration_since(t) < AUTO_CHECK_EVERY) {
+            return;
+        }
+        let refusals = STREAM_REFUSALS.swap(0, Relaxed);
+        s.step(now, f, physical, refusals)
+    };
+    if let Some((level, reason)) = changed {
+        AUTO_TEXTURE_DROP.store(u64::from(level), Relaxed);
+        tracing::info!(
+            "card memory: automatic texture detail adjusted to {} level(s) below the title's choice ({reason}; \
+             LARP_AUTO_TEXTURE_DROP=0 to disable)",
+            level
+        );
+    }
 }
 
 /// The card's memory as the layer goes by it this frame; `None`: the
@@ -210,10 +455,11 @@ pub fn ask_texture_drop(levels: u32) {
 /// coarsest stays.
 const MOST_TEXTURE_DROP: u32 = 2;
 
-/// The levels below the title's choice; read at every band the title
+/// The effective levels below the title's choice (the stricter of the player's
+/// setting and automatic low-VRAM scaling); read at every band the title
 /// chooses.
 pub fn texture_drop() -> u32 {
-    TEXTURE_DROP.load(Relaxed) as u32
+    (TEXTURE_DROP.load(Relaxed).max(AUTO_TEXTURE_DROP.load(Relaxed)) as u32).min(MOST_TEXTURE_DROP)
 }
 
 /// The title's band choice is the layer's: [`ask_texture_drop`] reaches it.
@@ -333,13 +579,19 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     let heaps = crate::texheap::blocks().map_or(String::new(), |[blocks, pooled, all]| {
         format!(
             "; the streamed textures' heaps: {blocks} of {} MB, {} MB in heaps of one texture",
-            mb(crate::texheap::BLOCK),
+            mb(crate::texheap::block_size()),
             mb(all.saturating_sub(pooled))
         )
     });
+    let auto_drop = AUTO_TEXTURE_DROP.load(Relaxed);
+    let auto_drop_note = if auto_drop > 0 {
+        format!("; auto texture drop {auto_drop} level(s)")
+    } else {
+        String::new()
+    };
     format!(
         "; the card's budget: target {} of a budget of {}{}, the use {} it by {}; by class: {classes} (what no pool names \
-         is with the required){heaps}; since the last line: {} of {} looks over the target, {} kept textures dropped for \
+         is with the required){heaps}{auto_drop_note}; since the last line: {} of {} looks over the target, {} kept textures dropped for \
          it ({} MB), {} textures placed in a heap made past it, {} given a heap of their own; of {} streamed textures \
          placed {} on 4 KiB, {} MB less than at 64 KiB",
         mb(f.target()),
@@ -357,4 +609,108 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         c[PLACED_SMALL],
         mb(c[PLACED_SMALL_SAVED]),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsStr;
+    use std::time::{Duration, Instant};
+
+    use super::{
+        AUTO_CALM_WINDOWS, AUTO_CHECK_EVERY, AUTO_ESCALATE_COOLDOWN, AUTO_OVER_WINDOWS, AUTO_REFUSAL_THRESHOLD,
+        AutoDrop, Figures, auto_drop_floor, auto_flag_on,
+    };
+
+    fn figs(budget_gb: u64, used_mb: u64) -> Figures {
+        let budget = budget_gb << 30;
+        Figures { budget, system: budget, used: used_mb << 20 }
+    }
+
+    #[test]
+    fn auto_drop_flag_defaults_on_and_respects_disable_values() {
+        assert!(auto_flag_on(None));
+        assert!(auto_flag_on(Some(OsStr::new(""))));
+        assert!(auto_flag_on(Some(OsStr::new("1"))));
+        assert!(auto_flag_on(Some(OsStr::new("on"))));
+        for off in ["0", "off", "OFF", "false", "FALSE", "no", "NO", " 0 "] {
+            assert!(!auto_flag_on(Some(OsStr::new(off))), "{off:?} should disable auto texture drop");
+        }
+    }
+
+    #[test]
+    fn auto_drop_leaves_high_vram_cards_untouched() {
+        let mut s = AutoDrop::default();
+        let t0 = Instant::now();
+        let f = figs(12, 13_000);
+        for i in 0..10u64 {
+            let t = t0 + AUTO_CHECK_EVERY * (i as u32 + 1);
+            assert_eq!(s.step(t, f, 12 << 30, 50), None);
+        }
+        assert_eq!(s.level, 0);
+        assert_eq!(auto_drop_floor(8 << 30), 0);
+        assert_eq!(auto_drop_floor(6 << 30), 1);
+    }
+
+    #[test]
+    fn auto_drop_escalates_on_refusals_and_respects_cooldown() {
+        let mut s = AutoDrop::default();
+        let t0 = Instant::now();
+        let f = figs(7, 5_000);
+        // First refusal burst on an 8 GB card escalates 0 -> 1.
+        assert_eq!(
+            s.step(t0, f, 8 << 30, AUTO_REFUSAL_THRESHOLD),
+            Some((1, "stream pool budget refusals"))
+        );
+        // Immediate next window within cooldown does not jump straight to 2.
+        assert_eq!(s.step(t0 + AUTO_CHECK_EVERY, f, 8 << 30, 100), None);
+        assert_eq!(s.level, 1);
+        // After cooldown expires, continued refusals escalate 1 -> 2.
+        assert_eq!(
+            s.step(t0 + AUTO_ESCALATE_COOLDOWN, f, 8 << 30, AUTO_REFUSAL_THRESHOLD),
+            Some((2, "stream pool budget refusals"))
+        );
+        // Capped at 2.
+        assert_eq!(
+            s.step(t0 + AUTO_ESCALATE_COOLDOWN * 2, f, 8 << 30, 100),
+            None
+        );
+        assert_eq!(s.level, 2);
+    }
+
+    #[test]
+    fn auto_drop_escalates_on_sustained_pressure_and_relaxes_with_hysteresis() {
+        let mut s = AutoDrop::default();
+        let mut t = Instant::now();
+        // 8 GB card, budget 7 GiB (7168 MiB), target = 7168 - 448 = 6720 MiB.
+        let over = figs(7, 6_900);
+        for _ in 0..(AUTO_OVER_WINDOWS - 1) {
+            assert_eq!(s.step(t, over, 8 << 30, 0), None);
+            t += AUTO_CHECK_EVERY;
+        }
+        assert_eq!(s.step(t, over, 8 << 30, 0), Some((1, "sustained VRAM usage above target")));
+
+        // Calm below target - 10% budget (6720 - 716 = 6004 MiB).
+        let calm = figs(7, 5_500);
+        for _ in 0..(AUTO_CALM_WINDOWS - 1) {
+            t += AUTO_CHECK_EVERY;
+            assert_eq!(s.step(t, calm, 8 << 30, 0), None);
+        }
+        t += AUTO_CHECK_EVERY;
+        assert_eq!(s.step(t, calm, 8 << 30, 0), Some((0, "sustained VRAM headroom")));
+        assert_eq!(s.level, 0);
+    }
+
+    #[test]
+    fn auto_drop_6gb_card_never_relaxes_below_baseline_floor() {
+        let mut s = AutoDrop::default();
+        let mut t = Instant::now();
+        assert!(s.seed_floor(auto_drop_floor(6 << 30), t));
+        assert_eq!(s.level, 1);
+        let calm = figs(5, 2_000);
+        for _ in 0..(AUTO_CALM_WINDOWS + 5) {
+            t += AUTO_CHECK_EVERY + Duration::from_millis(1);
+            assert_eq!(s.step(t, calm, 6 << 30, 0), None);
+        }
+        assert_eq!(s.level, 1);
+    }
 }
