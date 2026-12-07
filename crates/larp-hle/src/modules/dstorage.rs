@@ -462,22 +462,21 @@ fn total_ram_gib() -> Option<u64> {
     None
 }
 
-/// Physical-RAM worker tiers matching `larp_gpu::pipeline::make::memory_cap`.
+/// Physical-RAM worker tiers for DirectStorage I/O + decompression workers.
 ///
-/// Unset `LARP_DSTORAGE_WORKERS` shares system RAM with concurrent host
-/// D3D12 pipeline compilation (~400–600 MiB working set per compile worker,
-/// capped by the same tiers) and DirectStorage staging (`STAGING` = 32 MiB
-/// default, plus per-worker decode allocations and thread stacks). Bounding
-/// default decompression workers to `memory_cap(ram_gib)` (4 at <=16 GiB,
-/// 6 at <=24 GiB, 12 at <=32 GiB, 16 at <=64 GiB, 24 above, 8 if unknown;
-/// `GlobalMemoryStatusEx` rounds `ullTotalPhys >> 30` down, so 16/24/32/64 GiB
-/// hosts typically report 15/23/31/63 GiB) prevents thread/allocator pressure
-/// on high-core-count, 16–32 GiB PCs while workers run at
-/// `THREAD_PRIORITY_BELOW_NORMAL`. Explicit `LARP_DSTORAGE_WORKERS` /
-/// `DARNER_DSTORAGE_WORKERS` stays uncapped by RAM (`clamp(1, 64)`).
+/// Unlike host D3D12 pipeline compilers (~400–600 MiB working set each),
+/// DirectStorage workers reuse compact thread-local inflate/scratch buffers and
+/// overlap disk reads, zlib/BCPack decompression, and CPU mip detiling.
+/// Bounding defaults to `memory_cap(ram_gib)` (10 at <=24 GiB, 12 at <=32 GiB,
+/// 16 at <=64 GiB, 24 above, 8 if unknown; `GlobalMemoryStatusEx` rounds
+/// `ullTotalPhys >> 30` down, so 16/24/32/64 GiB hosts typically report
+/// 15/23/31/63 GiB) keeps rapid cutscene/world streaming responsive on
+/// high-core-count 16–24 GiB PCs without runaway thread counts. Explicit
+/// `LARP_DSTORAGE_WORKERS` / `DARNER_DSTORAGE_WORKERS` stays uncapped by RAM
+/// (`clamp(1, 64)`).
 fn memory_cap(ram_gib: Option<u64>) -> usize {
     match ram_gib {
-        Some(gb) if gb <= 24 => 6,
+        Some(gb) if gb <= 24 => 10,
         Some(gb) if gb <= 32 => 12,
         Some(gb) if gb <= 64 => 16,
         Some(_) => 24,
@@ -487,6 +486,23 @@ fn memory_cap(ram_gib: Option<u64>) -> usize {
 
 fn dstorage_workers_for(ram_gib: Option<u64>, parallelism: usize) -> usize {
     parallelism.max(1).min(memory_cap(ram_gib))
+}
+
+/// Windows thread priority for DirectStorage workers, parsed from
+/// `LARP_DSTORAGE_PRIORITY` (`below_normal` | `normal` | `above_normal`).
+/// Defaults to `normal` (0) so streaming reads/decompression/detiling are not
+/// starved behind title and command-recording threads during rapid scene cuts.
+fn parse_worker_priority(raw: Option<&str>) -> (i32, &'static str) {
+    match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("below" | "below_normal" | "low") => (-1, "below_normal"),
+        Some("above" | "above_normal" | "high") => (1, "above_normal"),
+        _ => (0, "normal"),
+    }
+}
+
+fn worker_priority() -> (i32, &'static str) {
+    static PRIO: OnceLock<(i32, &'static str)> = OnceLock::new();
+    *PRIO.get_or_init(|| parse_worker_priority(std::env::var("LARP_DSTORAGE_PRIORITY").ok().as_deref()))
 }
 
 /// The scheduler, with its workers started on first use; `None` if not
@@ -527,6 +543,8 @@ fn scheduler() -> Option<&'static Scheduler> {
             .and_then(|s| s.trim().parse::<usize>().ok())
             .map(|n| n.clamp(1, 64))
             .unwrap_or(default_workers);
+        let staging_mb = scheduler.lock().staging >> 20;
+        let (_, priority) = worker_priority();
         let started = (0..workers)
             .filter(|i| {
                 std::thread::Builder::new()
@@ -535,7 +553,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     .is_ok()
             })
             .count();
-        tracing::debug!(workers = started, "dstorage: workers");
+        tracing::info!(workers = started, staging_mb, priority, "dstorage: workers started");
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(stats::report);
     });
@@ -570,12 +588,16 @@ fn depth_now() -> (usize, usize) {
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
     #[cfg(windows)]
-    // SAFETY: pseudo-handle is valid for the current thread; keep decompression below title threads.
-    unsafe {
-        windows_sys::Win32::System::Threading::SetThreadPriority(
-            windows_sys::Win32::System::Threading::GetCurrentThread(),
-            windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
-        );
+    {
+        let (prio, _) = worker_priority();
+        // SAFETY: pseudo-handle is valid for the current thread; prio is one of
+        // THREAD_PRIORITY_{BELOW_NORMAL,NORMAL,ABOVE_NORMAL} (-1, 0, 1).
+        unsafe {
+            windows_sys::Win32::System::Threading::SetThreadPriority(
+                windows_sys::Win32::System::Threading::GetCurrentThread(),
+                prio,
+            );
+        }
     }
     let mut lanes = scheduler.lock();
     loop {
@@ -1501,11 +1523,11 @@ mod queue_tests {
 
     #[test]
     fn dstorage_workers_are_capped_by_installed_memory() {
-        assert_eq!(dstorage_workers_for(Some(15), 16), 6);
-        assert_eq!(dstorage_workers_for(Some(16), 16), 6);
-        assert_eq!(dstorage_workers_for(Some(17), 16), 6);
-        assert_eq!(dstorage_workers_for(Some(23), 16), 6);
-        assert_eq!(dstorage_workers_for(Some(24), 16), 6);
+        assert_eq!(dstorage_workers_for(Some(15), 16), 10);
+        assert_eq!(dstorage_workers_for(Some(16), 16), 10);
+        assert_eq!(dstorage_workers_for(Some(17), 16), 10);
+        assert_eq!(dstorage_workers_for(Some(23), 16), 10);
+        assert_eq!(dstorage_workers_for(Some(24), 16), 10);
         assert_eq!(dstorage_workers_for(Some(25), 16), 12);
         assert_eq!(dstorage_workers_for(Some(31), 24), 12);
         assert_eq!(dstorage_workers_for(Some(32), 16), 12);
@@ -1521,6 +1543,13 @@ mod queue_tests {
         assert_eq!(default_staging_for(STAGING, 4), STAGING);
         assert_eq!(default_staging_for(STAGING, 8), STAGING_MULTI_CORE_FLOOR);
         assert_eq!(default_staging_for(128 << 20, 16), 128 << 20);
+
+        assert_eq!(parse_worker_priority(None), (0, "normal"));
+        assert_eq!(parse_worker_priority(Some("normal")), (0, "normal"));
+        assert_eq!(parse_worker_priority(Some("below_normal")), (-1, "below_normal"));
+        assert_eq!(parse_worker_priority(Some("low")), (-1, "below_normal"));
+        assert_eq!(parse_worker_priority(Some("above_normal")), (1, "above_normal"));
+        assert_eq!(parse_worker_priority(Some("high")), (1, "above_normal"));
     }
 
     fn test_lanes(staging: u64) -> Lanes {

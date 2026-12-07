@@ -44,6 +44,13 @@ jobs:
       - name: Build release binary
         run: cargo build --release -p larp
 
+      - name: Build diagnostics release binary
+        shell: pwsh
+        run: |
+          Copy-Item "target\release\larp.exe" "larp.exe" -Force
+          cargo build --release -p larp --features diagnostics
+          Copy-Item "target\release\larp.exe" "larp-diagnostics.exe" -Force
+
       - name: Package release archive
         shell: pwsh
         run: |
@@ -54,18 +61,18 @@ jobs:
           if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
           New-Item -ItemType Directory -Path (Join-Path $stage "bin") -Force | Out-Null
 
-          Copy-Item "target\release\larp.exe" (Join-Path $stage "bin\larp.exe") -Force
+          Copy-Item "larp.exe" (Join-Path $stage "bin\larp.exe") -Force
           if (Test-Path "target\shader-replace") {
             Copy-Item "target\shader-replace" (Join-Path $stage "bin\shader-replace") -Recurse -Force
           }
 
           $zipName = "larp-$tag-windows-UPDATE.zip"
           Compress-Archive -Path (Join-Path $stage "*") -DestinationPath $zipName -Force
-          Copy-Item "target\release\larp.exe" "larp.exe" -Force
 
           $hashes = @(
             (Get-FileHash $zipName -Algorithm SHA256),
-            (Get-FileHash "larp.exe" -Algorithm SHA256)
+            (Get-FileHash "larp.exe" -Algorithm SHA256),
+            (Get-FileHash "larp-diagnostics.exe" -Algorithm SHA256)
           ) | ForEach-Object { "$($_.Hash.ToLowerInvariant())  $(Split-Path $_.Path -Leaf)" }
           $hashes | Out-File -FilePath "SHA256SUMS.txt" -Encoding ascii
 
@@ -77,17 +84,16 @@ jobs:
           $tag = $env:RELEASE_TAG
           $zipName = "larp-$tag-windows-UPDATE.zip"
           $notes = @"
-          ## Low-VRAM Streaming Optimizations ($tag)
+          ## Low-VRAM, Low-RAM & Streaming Optimizations ($tag)
 
           **Shader/pipeline cache:** ``Cache: NONE`` (compatible with existing ``Larp\cache`` — no shader recompilation needed).
 
-          ### What Changed
-          - **Calibrated Low-VRAM Auto Stream Budget (46% on 8 GB / 38% on 6 GB):** Replaces the overly conservative 33% (``1/3``) auto cap that left ~1.9 GiB of VRAM unused on 8 GB GPUs while causing >100M stream-pool refusals in 2 minutes. Verified A/B on RTX 4060 Laptop 8 GB (Series S): stream refusals dropped from **108,184,775 -> 0**, open-world ``draws/frame`` rose **+40%** (``~3,560 -> ~5,000``), textures stayed at full detail without forced ``-2`` drop, and VRAM remained safely capped at ``5.59 GiB / 7.15 GiB`` DXGI budget (``5.92 GiB / 8.19 GiB`` total GPU VRAM).
-          - **Automatic Low-VRAM Texture Detail Scaling (``LARP_AUTO_TEXTURE_DROP``):** On ``< 10 GiB`` GPUs (or low ``--card-budget``), automatically steps streamed texture detail down (up to 2 levels, with cooldown/hysteresis and a 32-refusal window threshold) when the stream pool starves or VRAM stays above target. Starts at 1 level down on 6 GiB cards; respects stricter ``LARP_TEXTURE_DETAIL`` / ``F10`` settings and can be disabled with ``LARP_AUTO_TEXTURE_DROP=0``.
-          - **Adaptive D3D12MA Texture Heap Block Size (``LARP_TEXHEAP_BLOCK_MB``):** Scales streamed-texture heap blocks from ``64 MiB`` down to ``32 MiB`` (7–10 GiB GPUs) and ``16 MiB`` (``< 7 GiB`` GPUs) to reduce fragmentation and return empty heaps to WDDM faster.
-          - **Faster Sparse Chunk Reclaim Under VRAM Pressure:** Shortens unused geometry/ray-tracing 4 MiB sparse-chunk idle timeout from ``2 s`` to ``250 ms`` whenever VRAM usage exceeds target.
-          - **Smaller Card Buffer Heaps on Low-VRAM GPUs:** Reduces ``Kind::Card`` placed-buffer heap size from ``128 MiB`` to ``64 MiB`` on ``< 10 GiB`` GPUs, cutting spare-heap footprint and fragmentation in half.
-          - **Stream Pool Auto-Budget Safeguards:** Falls back to the card's share of physical memory if DXGI process budget is 0 at startup and enforces a ``1 GiB`` floor so transient background apps at launch cannot crush the stream pool.
+          ### Highlights
+          - **Merged latest upstream ``larpcity/larp:main``:** includes ``mimalloc`` global allocator (#2100), macro-tile cache-line coalesced texture detiling (#1716), ``dstorage`` dropped mip-read completion fix (#2231), warm manifest + cached root signatures (#2007), small GPU-owned copies in shared heaps (#1717), present fast-path (#1448), and shader translation speedup (#2233).
+          - **DirectStorage Streaming Throughput Boost:** raises default ``dstorage`` worker priority from ``BELOW_NORMAL`` to ``NORMAL`` (configurable via ``LARP_DSTORAGE_PRIORITY=below_normal|normal|above_normal``) and scales default workers on ``<= 24 GiB`` multi-core hosts from ``6`` to ``10`` (with ``64 MiB`` staging floor on ``>= 8`` threads).
+          - **16 GB RAM Optimizations:** purges ~861 MB of post-warmup translated shader DXIL while keeping live pipeline metadata lock-free, disables startup drawn-pipeline retention by default on ``<= 16 GiB`` RAM (``LARP_KEEP_DRAWN_PIPELINES=1`` overrides), shrinks PC ``Upload/ReadBack/Shared`` heaps to ``32 MiB`` on ``<= 16 GiB`` RAM, and caps ``dstorage`` write-back queue to ``64 MiB``.
+          - **8 GB / 6 GB Low-VRAM Streaming Optimizations:** calibrated auto stream budget (46% / 38%), automatic low-VRAM texture detail scaling (``LARP_AUTO_TEXTURE_DROP``), 32/16 MiB D3D12MA texture blocks, 250 ms pressure sparse-chunk reclaim, and 64 MiB card buffer heaps.
+          - **Includes ``larp-diagnostics.exe``:** optional ``--features diagnostics`` build for 5-second millisecond breakdown of ``dstorage`` disk read / zlib / BCPack / queue wait / ``mips`` / ``pager`` telemetry.
 
           ### Install
           Extract ``$zipName`` over your existing ``Larp\`` folder (or replace ``Larp\bin\larp.exe`` directly).
@@ -95,8 +101,8 @@ jobs:
           $notes | Out-File -FilePath "release-notes.md" -Encoding utf8
 
           if (gh release view $tag 2>$null) {
-            gh release upload $tag $zipName "larp.exe" "SHA256SUMS.txt" --clobber
-            gh release edit $tag --title "larp $tag (Low-VRAM Streaming)" --notes-file "release-notes.md"
+            gh release upload $tag $zipName "larp.exe" "larp-diagnostics.exe" "SHA256SUMS.txt" --clobber
+            gh release edit $tag --title "larp $tag (Low-VRAM + Low-RAM + Streaming)" --notes-file "release-notes.md"
           } else {
-            gh release create $tag $zipName "larp.exe" "SHA256SUMS.txt" --title "larp $tag (Low-VRAM Streaming)" --notes-file "release-notes.md"
+            gh release create $tag $zipName "larp.exe" "larp-diagnostics.exe" "SHA256SUMS.txt" --title "larp $tag (Low-VRAM + Low-RAM + Streaming)" --notes-file "release-notes.md"
           }

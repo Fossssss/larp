@@ -60,7 +60,7 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface};
 /// the largest buffer cut from one (larger ones are committed, as before).
 const HEAP: u64 = 128 << 20;
 const LOW_VRAM_CARD_HEAP: u64 = 64 << 20;
-const LOW_RAM_PC_HEAP: u64 = 64 << 20;
+const LOW_RAM_PC_HEAP: u64 = 32 << 20;
 const MOST: u64 = 32 << 20;
 
 #[inline]
@@ -543,7 +543,7 @@ mod tests {
 
     #[test]
     fn pc_heaps_shrink_on_16gb_ram_hosts() {
-        assert!(LOW_RAM_PC_HEAP >= MOST * 2);
+        assert!(LOW_RAM_PC_HEAP >= MOST);
         for kind in [Kind::Upload, Kind::ReadBack, Kind::Shared] {
             assert_eq!(heap_size_for_system(kind, 8 << 30, Some(15)), LOW_RAM_PC_HEAP);
             assert_eq!(heap_size_for_system(kind, 8 << 30, Some(16)), LOW_RAM_PC_HEAP);
