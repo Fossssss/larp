@@ -117,9 +117,14 @@ struct Heap {
     free_bytes: u64,
 }
 
+#[inline]
+const fn heap_is_empty(free_bytes: u64, size: u64) -> bool {
+    free_bytes == size
+}
+
 impl Heap {
     fn empty(&self) -> bool {
-        self.free_bytes == self.size
+        heap_is_empty(self.free_bytes, self.size)
     }
 }
 
@@ -493,7 +498,7 @@ pub(crate) fn counts() -> [u64; 5] {
 
 #[cfg(test)]
 mod tests {
-    use super::{HEAP, Kind, LOW_VRAM_CARD_HEAP, MOST, heap_size_for};
+    use super::{HEAP, Kind, LOW_VRAM_CARD_HEAP, MOST, heap_is_empty, heap_size_for};
 
     #[test]
     fn card_heaps_shrink_on_low_vram_cards_while_other_kinds_stay_unchanged() {
@@ -506,5 +511,18 @@ mod tests {
         assert_eq!(heap_size_for(Kind::Upload, 6 << 30), HEAP);
         assert_eq!(heap_size_for(Kind::ReadBack, 6 << 30), HEAP);
         assert_eq!(heap_size_for(Kind::Shared, 6 << 30), HEAP);
+    }
+
+    #[test]
+    fn mixed_64_and_128_mib_heap_accounting_uses_each_heaps_own_size() {
+        let small = heap_size_for(Kind::Card, 8 << 30);
+        let large = heap_size_for(Kind::Upload, 8 << 30);
+        assert_eq!(small, LOW_VRAM_CARD_HEAP);
+        assert_eq!(large, HEAP);
+        // A 64 MiB heap becomes empty at 64 MiB free; a 128 MiB heap does not.
+        assert!(heap_is_empty(small, small));
+        assert!(!heap_is_empty(small - 65536, small));
+        assert!(!heap_is_empty(small, large));
+        assert!(heap_is_empty(large, large));
     }
 }

@@ -165,9 +165,11 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
     ASKED.store(budget.unwrap_or(0), Relaxed);
 }
 
-/// Minimum automatic stream budget on low-VRAM cards (1 GiB, capped at the
-/// card's target fraction of physical memory) so a transient background app at
-/// launch cannot crush the stream pool below what models need to spawn.
+/// Minimum automatic stream budget on low-VRAM cards (1 GiB, always clamped
+/// to at most half of the effective `min(process_budget, physical)` limit) so
+/// a transient background app at launch cannot crush the stream pool below
+/// what models need to spawn without ever exceeding 50% of the active DXGI
+/// process budget.
 const AUTO_STREAM_FLOOR: u64 = 1 << 30;
 /// Automatic stream-pool share of `min(process_budget, physical)` on 7–10 GiB
 /// cards (8 GB class) and < 7 GiB cards (6 GB class).
@@ -184,14 +186,14 @@ const AUTO_STREAM_PCT_6GB: u64 = 38;
 /// The pool budget to lower the title's to: the launch's own where it asked
 /// for one, else — on a card whose dedicated memory is under 10 GiB —
 /// [`AUTO_STREAM_PCT_8GB`]% (7–10 GiB cards) or [`AUTO_STREAM_PCT_6GB`]%
-/// (< 7 GiB cards) of the smaller of physical memory and the process's current
-/// card budget (falling back to physical memory if the process budget is
-/// unknown, and keeping at least [`AUTO_STREAM_FLOOR`] up to that share of
-/// physical memory), else none (the title's stands). The classification is by
+/// (< 7 GiB cards) of `limit = min(process_budget, physical)` (falling back to
+/// `physical` only when `process_budget` is `None`, never when DXGI genuinely
+/// reports `Some(0)`), keeping at least [`AUTO_STREAM_FLOOR`] clamped to
+/// `limit / 2`, else none (the title's stands). The classification is by
 /// the adapter's physical memory, not the process budget (which moves with
 /// other processes and `--card-budget`): a large card under pressure is not a
 /// small card. [`lower_budget`] still only ever lowers.
-fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
+fn auto_stream_budget(asked: u64, process_budget: Option<u64>, physical: u64) -> u64 {
     if asked != 0 {
         return asked;
     }
@@ -199,9 +201,12 @@ fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
         return 0;
     }
     let pct = if physical < (7 << 30) { AUTO_STREAM_PCT_6GB } else { AUTO_STREAM_PCT_8GB };
-    let effective = if process_budget == 0 { physical } else { process_budget.min(physical) };
-    let target = (effective * pct) / 100;
-    let floor = AUTO_STREAM_FLOOR.min((physical * pct) / 100);
+    let limit = match process_budget {
+        Some(budget) => budget.min(physical),
+        None => physical,
+    };
+    let target = (limit * pct) / 100;
+    let floor = AUTO_STREAM_FLOOR.min(limit / 2);
     target.max(floor) & !0xFFFF
 }
 
@@ -250,7 +255,7 @@ fn lower_budget() {
     let source = if asked != 0 { "--stream-budget" } else { "auto for this card's memory" };
     let physical = crate::host::host().map_or(0, |h| h.adapter_memory());
     crate::cardmem::init_low_vram_texture_drop(physical);
-    let process = crate::cardmem::figures().map_or(0, |f| f.budget);
+    let process = crate::cardmem::figures().map(|f| f.budget);
     let asked = auto_stream_budget(asked, process, physical);
     if asked == 0 {
         return;
@@ -1289,30 +1294,43 @@ mod tests {
     fn auto_stream_budget_only_lowers_small_cards_without_an_asked_budget() {
         const MIB: u64 = 1 << 20;
         // An asked-for budget always stands, whatever the card.
-        assert_eq!(auto_stream_budget(2000 * MIB, 8 << 30, 8 << 30), 2000 * MIB);
-        assert_eq!(auto_stream_budget(2000 * MIB, 16 << 30, 16 << 30), 2000 * MIB);
+        assert_eq!(auto_stream_budget(2000 * MIB, Some(8 << 30), 8 << 30), 2000 * MIB);
+        assert_eq!(auto_stream_budget(2000 * MIB, Some(16 << 30), 16 << 30), 2000 * MIB);
         // No ask: 46% on 7–10 GiB cards and 38% on < 7 GiB cards of the smaller
         // of process budget and the adapter's physical memory.
-        assert_eq!(auto_stream_budget(0, 8 << 30, 8 << 30), (((8 << 30) * 46) / 100) & !0xFFFF);
-        assert_eq!(auto_stream_budget(0, 6 << 30, 8 << 30), (((6 << 30) * 46) / 100) & !0xFFFF);
-        assert_eq!(auto_stream_budget(0, 5 << 30, 6 << 30), (((5 << 30) * 38) / 100) & !0xFFFF);
+        assert_eq!(auto_stream_budget(0, Some(8 << 30), 8 << 30), (((8 << 30) * 46) / 100) & !0xFFFF);
+        assert_eq!(auto_stream_budget(0, Some(6 << 30), 8 << 30), (((6 << 30) * 46) / 100) & !0xFFFF);
+        assert_eq!(auto_stream_budget(0, Some(5 << 30), 6 << 30), (((5 << 30) * 38) / 100) & !0xFFFF);
         // A larger adapter whose process budget currently sits below the
         // gate (pressure, or a low --card-budget) is not a small card.
-        assert_eq!(auto_stream_budget(0, 8 << 30, 16 << 30), 0);
-        assert_eq!(auto_stream_budget(0, 4 << 30, 16 << 30), 0);
+        assert_eq!(auto_stream_budget(0, Some(8 << 30), 16 << 30), 0);
+        assert_eq!(auto_stream_budget(0, Some(4 << 30), 16 << 30), 0);
         // At and above the physical gate, and with physical unknown,
         // nothing is asked for.
-        assert_eq!(auto_stream_budget(0, 10 << 30, 10 << 30), 0);
-        assert_eq!(auto_stream_budget(0, 16 << 30, 16 << 30), 0);
-        assert_eq!(auto_stream_budget(0, 0, 0), 0);
-        assert_eq!(auto_stream_budget(0, 8 << 30, 0), 0);
-        // When physical is a small card but process budget is not yet known,
-        // fall back to that card's share of physical rather than skipping the cap.
-        assert_eq!(auto_stream_budget(0, 0, 8 << 30), (((8 << 30) * 46) / 100) & !0xFFFF);
-        // A transient startup squeeze on process budget keeps at least 1 GiB
-        // (capped at the card's share of physical on very small cards).
-        assert_eq!(auto_stream_budget(0, 1500 * MIB, 8 << 30), 1 << 30);
-        assert_eq!(auto_stream_budget(0, 1500 * MIB, 2 << 30), (((2 << 30) * 38) / 100) & !0xFFFF);
+        assert_eq!(auto_stream_budget(0, Some(10 << 30), 10 << 30), 0);
+        assert_eq!(auto_stream_budget(0, Some(16 << 30), 16 << 30), 0);
+        assert_eq!(auto_stream_budget(0, None, 0), 0);
+        assert_eq!(auto_stream_budget(0, Some(8 << 30), 0), 0);
+        // When physical is a small card and DXGI process budget is missing (`None`),
+        // fall back to that card's share of physical; a genuine reported zero
+        // (`Some(0)`) stays conservative (`0`) instead of substituting physical.
+        assert_eq!(auto_stream_budget(0, None, 8 << 30), (((8 << 30) * 46) / 100) & !0xFFFF);
+        assert_eq!(auto_stream_budget(0, Some(0), 8 << 30), 0);
+        // Floor is always clamped to at most half of `min(process_budget, physical)`,
+        // so sub-2 GiB process budgets and tiny adapters never exceed 50% of budget.
+        assert_eq!(auto_stream_budget(0, Some(1 << 30), 1 << 30), 512 * MIB);
+        assert_eq!(auto_stream_budget(0, Some(500 * MIB), 8 << 30), 250 * MIB);
+        assert_eq!(auto_stream_budget(0, Some(1500 * MIB), 8 << 30), 750 * MIB);
+        assert_eq!(auto_stream_budget(0, Some(2 << 30), 8 << 30), 1 << 30);
+    }
+
+    #[test]
+    fn room_refusals_do_not_escalate_auto_texture_drop() {
+        let before = crate::cardmem::stream_refusal_count();
+        refuse(REFUSED_ROOM, 64 << 10);
+        assert_eq!(crate::cardmem::stream_refusal_count(), before);
+        refuse(REFUSED_BUDGET, 64 << 10);
+        assert!(crate::cardmem::stream_refusal_count() > before);
     }
 
     fn refused(budget: u64, budget_bytes: u64, room: u64, room_bytes: u64) -> Refused {

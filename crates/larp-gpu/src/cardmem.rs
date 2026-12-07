@@ -367,6 +367,11 @@ pub(crate) fn note_stream_refusal() {
     STREAM_REFUSALS.fetch_add(1, Relaxed);
 }
 
+#[cfg(test)]
+pub(crate) fn stream_refusal_count() -> u64 {
+    STREAM_REFUSALS.load(Relaxed)
+}
+
 /// Seeds the initial automatic texture detail floor once the adapter's
 /// dedicated memory is known (`crate::pager::lower_budget`).
 pub(crate) fn init_low_vram_texture_drop(physical: u64) {
@@ -656,25 +661,46 @@ mod tests {
         let mut s = AutoDrop::default();
         let t0 = Instant::now();
         let f = figs(7, 5_000);
-        // First refusal burst on an 8 GB card escalates 0 -> 1.
+        // 31 refusals (threshold - 1) must NOT escalate.
+        assert_eq!(s.step(t0, f, 8 << 30, AUTO_REFUSAL_THRESHOLD - 1), None);
+        assert_eq!(s.level, 0);
+        // 32 refusals (exact threshold) escalates 0 -> 1.
+        let t1 = t0 + AUTO_CHECK_EVERY;
         assert_eq!(
-            s.step(t0, f, 8 << 30, AUTO_REFUSAL_THRESHOLD),
+            s.step(t1, f, 8 << 30, AUTO_REFUSAL_THRESHOLD),
             Some((1, "stream pool budget refusals"))
         );
         // Immediate next window within cooldown does not jump straight to 2.
-        assert_eq!(s.step(t0 + AUTO_CHECK_EVERY, f, 8 << 30, 100), None);
+        assert_eq!(s.step(t1 + AUTO_CHECK_EVERY, f, 8 << 30, 100), None);
         assert_eq!(s.level, 1);
-        // After cooldown expires, continued refusals escalate 1 -> 2.
+        // After cooldown expires, 31 refusals still does not escalate; 32 escalates 1 -> 2.
+        let t2 = t1 + AUTO_ESCALATE_COOLDOWN;
+        assert_eq!(s.step(t2, f, 8 << 30, AUTO_REFUSAL_THRESHOLD - 1), None);
+        assert_eq!(s.level, 1);
+        let t3 = t2 + AUTO_CHECK_EVERY;
         assert_eq!(
-            s.step(t0 + AUTO_ESCALATE_COOLDOWN, f, 8 << 30, AUTO_REFUSAL_THRESHOLD),
+            s.step(t3, f, 8 << 30, AUTO_REFUSAL_THRESHOLD),
             Some((2, "stream pool budget refusals"))
         );
         // Capped at 2.
         assert_eq!(
-            s.step(t0 + AUTO_ESCALATE_COOLDOWN * 2, f, 8 << 30, 100),
+            s.step(t3 + AUTO_ESCALATE_COOLDOWN, f, 8 << 30, 100),
             None
         );
         assert_eq!(s.level, 2);
+
+        // Two-level recovery: 2 -> 1 -> 0 across two consecutive calm periods.
+        let calm = figs(7, 5_000);
+        let mut t = t3 + AUTO_ESCALATE_COOLDOWN;
+        for expected in [1u32, 0u32] {
+            for _ in 0..(AUTO_CALM_WINDOWS - 1) {
+                t += AUTO_CHECK_EVERY;
+                assert_eq!(s.step(t, calm, 8 << 30, 0), None);
+            }
+            t += AUTO_CHECK_EVERY;
+            assert_eq!(s.step(t, calm, 8 << 30, 0), Some((expected, "sustained VRAM headroom")));
+            assert_eq!(s.level, expected);
+        }
     }
 
     #[test]
