@@ -165,9 +165,16 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
     ASKED.store(budget.unwrap_or(0), Relaxed);
 }
 
+/// Minimum automatic stream budget on low-VRAM cards (1 GiB, capped at a third
+/// of physical memory) so a transient background app at launch cannot crush the
+/// stream pool below what models need to spawn.
+const AUTO_STREAM_FLOOR: u64 = 1 << 30;
+
 /// The pool budget to lower the title's to: the launch's own where it asked
 /// for one, else — on a card whose dedicated memory is under 10 GiB — a
-/// third of the smaller of that and the process's current card budget,
+/// third of the smaller of that and the process's current card budget (falling
+/// back to a third of physical memory if the process budget is unknown, and
+/// keeping at least [`AUTO_STREAM_FLOOR`] up to a third of physical memory),
 /// else none (the title's stands). The classification is by the adapter's
 /// physical memory, not the process budget (which moves with other
 /// processes and `--card-budget`): a large card under pressure is not a
@@ -184,7 +191,10 @@ fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
     if physical == 0 || physical >= (10 << 30) {
         return 0;
     }
-    (process_budget.min(physical) / 3) & !0xFFFF
+    let effective = if process_budget == 0 { physical } else { process_budget.min(physical) };
+    let third = effective / 3;
+    let floor = AUTO_STREAM_FLOOR.min(physical / 3);
+    third.max(floor) & !0xFFFF
 }
 
 /// Where the title's pool budget came from: [`BUDGET_TITLES`] until
@@ -231,6 +241,7 @@ fn lower_budget() {
     let from = if asked != 0 { BUDGET_ASKED } else { BUDGET_AUTO };
     let source = if asked != 0 { "--stream-budget" } else { "auto for this card's memory" };
     let physical = crate::host::host().map_or(0, |h| h.adapter_memory());
+    crate::cardmem::init_low_vram_texture_drop(physical);
     let process = crate::cardmem::figures().map_or(0, |f| f.budget);
     let asked = auto_stream_budget(asked, process, physical);
     if asked == 0 {
@@ -1061,6 +1072,9 @@ fn add(i: usize, n: u64) {
 /// [`REFUSED_ROOM`]): counted, and its bytes summed.
 fn refuse(i: usize, bytes: u64) {
     add(i, 1);
+    if i == REFUSED_BUDGET {
+        crate::cardmem::note_stream_refusal();
+    }
     add(if i == REFUSED_BUDGET { REFUSED_BUDGET_BYTES } else { REFUSED_ROOM_BYTES }, bytes);
 }
 
@@ -1277,12 +1291,19 @@ mod tests {
         // gate (pressure, or a low --card-budget) is not a small card.
         assert_eq!(auto_stream_budget(0, 8 << 30, 16 << 30), 0);
         assert_eq!(auto_stream_budget(0, 4 << 30, 16 << 30), 0);
-        // At and above the physical gate, and with either figure unknown,
+        // At and above the physical gate, and with physical unknown,
         // nothing is asked for.
         assert_eq!(auto_stream_budget(0, 10 << 30, 10 << 30), 0);
         assert_eq!(auto_stream_budget(0, 16 << 30, 16 << 30), 0);
         assert_eq!(auto_stream_budget(0, 0, 0), 0);
         assert_eq!(auto_stream_budget(0, 8 << 30, 0), 0);
+        // When physical is a small card but process budget is not yet known,
+        // fall back to a third of physical rather than skipping the cap.
+        assert_eq!(auto_stream_budget(0, 0, 8 << 30), ((8 << 30) / 3) & !0xFFFF);
+        // A transient startup squeeze on process budget keeps at least 1 GiB
+        // (capped at physical / 3 on very small cards).
+        assert_eq!(auto_stream_budget(0, 1500 * MIB, 8 << 30), 1 << 30);
+        assert_eq!(auto_stream_budget(0, 1500 * MIB, 2 << 30), ((2 << 30) / 3) & !0xFFFF);
     }
 
     fn refused(budget: u64, budget_bytes: u64, room: u64, room_bytes: u64) -> Refused {

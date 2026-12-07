@@ -78,6 +78,14 @@ const TILE: u64 = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES as u64;
 
 /// How long a mapped chunk stands with no user before it is unmapped, in microseconds.
 const IDLE_US: u64 = 2_000_000;
+/// Shortened idle timeout while card memory is over its target (`crate::cardmem::over_target`),
+/// so unused geometry and ray-tracing chunks return to the card sooner under VRAM pressure.
+const IDLE_PRESSURE_US: u64 = 250_000;
+
+#[inline]
+const fn idle_timeout_us(over_target: bool) -> u64 {
+    if over_target { IDLE_PRESSURE_US } else { IDLE_US }
+}
 
 /// What a buffer is for, for the counts.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -456,6 +464,7 @@ pub(crate) fn send(host: &crate::host::Host) {
         return;
     }
     let now = crate::host::now_us();
+    let idle_us = idle_timeout_us(crate::cardmem::over_target());
     let (mut maps, mut unmaps) = (Vec::new(), Vec::new());
     // Whether a chunk of the pieces' buffers is among those mapped (module comment).
     let mut geometry = false;
@@ -483,7 +492,7 @@ pub(crate) fn send(host: &crate::host::Host) {
             MAPS[e.class as usize].fetch_add(1, Ordering::Relaxed);
         }
         while let Some(&(at, id, c)) = idle.front() {
-            if at + IDLE_US > now {
+            if at + idle_us > now {
                 break;
             }
             idle.pop_front();
@@ -601,5 +610,17 @@ pub(crate) fn counts(class: Class) -> Counts {
         refused: get(&REFUSED),
         maps: MAPS[i].swap(0, Ordering::Relaxed),
         unmaps: UNMAPS[i].swap(0, Ordering::Relaxed),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{IDLE_PRESSURE_US, IDLE_US, idle_timeout_us};
+
+    #[test]
+    fn idle_timeout_shortens_under_vram_pressure() {
+        assert_eq!(idle_timeout_us(false), IDLE_US);
+        assert_eq!(idle_timeout_us(true), IDLE_PRESSURE_US);
+        assert!(IDLE_PRESSURE_US < IDLE_US);
     }
 }

@@ -1,0 +1,101 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag name (e.g. v1.2.4-lowvram)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    name: Build & Publish Windows Release
+    runs-on: windows-latest
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: 1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace unit tests
+        run: cargo test --workspace
+
+      - name: Verify PR #376 Windows PSO blob scoping test
+        run: cargo test -p larp-gpu --lib legacy_windows_blobs_are_ignored_and_incomplete_identity_reuses_only_memory
+
+      - name: Check diagnostics feature build
+        run: cargo check --workspace --features diagnostics
+
+      - name: Build release binary
+        run: cargo build --release -p larp
+
+      - name: Package release archive
+        shell: pwsh
+        run: |
+          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
+          "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+          $stage = Join-Path $env:RUNNER_TEMP "larp-release"
+          if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
+          New-Item -ItemType Directory -Path (Join-Path $stage "bin") -Force | Out-Null
+
+          Copy-Item "target\release\larp.exe" (Join-Path $stage "bin\larp.exe") -Force
+          if (Test-Path "target\shader-replace") {
+            Copy-Item "target\shader-replace" (Join-Path $stage "bin\shader-replace") -Recurse -Force
+          }
+
+          $zipName = "larp-$tag-windows-UPDATE.zip"
+          Compress-Archive -Path (Join-Path $stage "*") -DestinationPath $zipName -Force
+          Copy-Item "target\release\larp.exe" "larp.exe" -Force
+
+          $hashes = @(
+            (Get-FileHash $zipName -Algorithm SHA256),
+            (Get-FileHash "larp.exe" -Algorithm SHA256)
+          ) | ForEach-Object { "$($_.Hash.ToLowerInvariant())  $(Split-Path $_.Path -Leaf)" }
+          $hashes | Out-File -FilePath "SHA256SUMS.txt" -Encoding ascii
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = $env:RELEASE_TAG
+          $zipName = "larp-$tag-windows-UPDATE.zip"
+          $notes = @"
+          ## Low-VRAM Streaming Optimizations ($tag)
+
+          **Shader/pipeline cache:** ``Cache: NONE`` (compatible with existing ``Larp\cache`` — no shader recompilation needed).
+
+          ### What Changed
+          - **Automatic Low-VRAM Texture Detail Scaling (``LARP_AUTO_TEXTURE_DROP``):** On ``< 10 GiB`` GPUs (or low ``--card-budget``), automatically steps streamed texture detail down (up to 2 levels, with hysteresis/cooldown) when the stream pool suffers budget refusals or VRAM stays above target, preventing model/geometry starvation. Starts at 1 level down on 6 GiB cards; respects stricter ``LARP_TEXTURE_DETAIL`` / ``F10`` settings and can be disabled with ``LARP_AUTO_TEXTURE_DROP=0``.
+          - **Adaptive D3D12MA Texture Heap Block Size (``LARP_TEXHEAP_BLOCK_MB``):** Scales streamed-texture heap blocks from ``64 MiB`` down to ``32 MiB`` (7–10 GiB GPUs) and ``16 MiB`` (``< 7 GiB`` GPUs) to reduce fragmentation and return empty heaps to WDDM faster.
+          - **Faster Sparse Chunk Reclaim Under VRAM Pressure:** Shortens unused geometry/ray-tracing 4 MiB sparse-chunk idle timeout from ``2 s`` to ``250 ms`` whenever VRAM usage exceeds target.
+          - **Smaller Card Buffer Heaps on Low-VRAM GPUs:** Reduces ``Kind::Card`` placed-buffer heap size from ``128 MiB`` to ``64 MiB`` on ``< 10 GiB`` GPUs, cutting spare-heap footprint and fragmentation in half.
+          - **Stream Pool Auto-Budget Safeguards:** Falls back to ``physical / 3`` if DXGI process budget is temporarily 0 at startup and enforces a ``1 GiB`` floor (up to ``physical / 3``) so transient background apps at launch cannot crush the stream pool.
+
+          ### Install
+          Extract ``$zipName`` over your existing ``Larp\`` folder (or replace ``Larp\bin\larp.exe`` directly).
+          "@
+          $notes | Out-File -FilePath "release-notes.md" -Encoding utf8
+
+          if (gh release view $tag 2>$null) {
+            gh release upload $tag $zipName "larp.exe" "SHA256SUMS.txt" --clobber
+            gh release edit $tag --title "larp $tag (Low-VRAM Streaming)" --notes-file "release-notes.md"
+          } else {
+            gh release create $tag $zipName "larp.exe" "SHA256SUMS.txt" --title "larp $tag (Low-VRAM Streaming)" --notes-file "release-notes.md"
+          }
