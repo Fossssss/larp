@@ -85,6 +85,7 @@ const INDEX_CHUNK_RECORDS: usize = 910;
 
 const FILE_SHARE_READ: u32 = 1;
 const FILE_SHARE_WRITE: u32 = 2;
+const FILE_FLAG_RANDOM_ACCESS: u32 = 0x1000_0000;
 
 /// Not opened yet, being read, serving, or failed to open (nothing served
 /// or stored).
@@ -223,7 +224,7 @@ pub(crate) fn open(dir: PathBuf) {
 
 /// The store's identity: its format and the decoder (its source and
 /// tables), which fix an entry's bytes. A change to what a key means or
-/// to the stages before the decoder (`super::unpacked_source`) raises
+/// to the stages before the decoder (`super::with_unpacked_source`) raises
 /// [`FORMAT`].
 fn identity() -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
@@ -605,6 +606,7 @@ impl Reader {
             self.open = OpenOptions::new()
                 .read(true)
                 .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                .custom_flags(FILE_FLAG_RANDOM_ACCESS)
                 .open(path)
                 .ok()
                 .map(|file| (path.to_path_buf(), file));

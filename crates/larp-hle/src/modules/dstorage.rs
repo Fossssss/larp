@@ -23,7 +23,6 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
@@ -131,17 +130,20 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     const GENERIC_READ: u32 = 0x8000_0000;
     const FILE_SHARE_READ: u32 = 1;
     const OPEN_EXISTING: u32 = 3;
+    const FILE_FLAG_RANDOM_ACCESS: u32 = 0x1000_0000;
     if path.is_null() {
         return E_INVALIDARG;
     }
     // Goes through `files`, so paths on our virtual drives work too.
+    // `FILE_FLAG_RANDOM_ACCESS` disables Windows Cache Manager sequential
+    // read-ahead on multi-GB archives served via tiny 4-64 KiB random seeks.
     let handle = super::files::CreateFileW(
         path,
         GENERIC_READ,
         FILE_SHARE_READ,
         std::ptr::null(),
         OPEN_EXISTING,
-        0,
+        FILE_FLAG_RANDOM_ACCESS,
         std::ptr::null_mut(),
     );
     // SAFETY: the title passes a NUL-terminated path.
@@ -465,22 +467,21 @@ fn total_ram_gib() -> Option<u64> {
 /// Physical-RAM worker tiers for DirectStorage I/O + decompression workers.
 ///
 /// Unlike host D3D12 pipeline compilers (~400–600 MiB working set each),
-/// DirectStorage workers reuse compact thread-local inflate/scratch buffers and
-/// overlap disk reads, zlib/BCPack decompression, and CPU mip detiling.
-/// Bounding defaults to `memory_cap(ram_gib)` (10 at <=24 GiB, 12 at <=32 GiB,
-/// 16 at <=64 GiB, 24 above, 8 if unknown; `GlobalMemoryStatusEx` rounds
+/// DirectStorage workers spend ~90% of their time blocked in kernel disk reads
+/// and reuse compact thread-local inflate/read scratch buffers (capped at
+/// 4 MiB each). Bounding defaults to `memory_cap(ram_gib)` (16 at <=32 GiB,
+/// 20 at <=64 GiB, 24 above, 12 if unknown; `GlobalMemoryStatusEx` rounds
 /// `ullTotalPhys >> 30` down, so 16/24/32/64 GiB hosts typically report
-/// 15/23/31/63 GiB) keeps rapid cutscene/world streaming responsive on
-/// high-core-count 16–24 GiB PCs without runaway thread counts. Explicit
+/// 15/23/31/63 GiB) keeps SATA AHCI NCQ and NVMe queues fed during rapid
+/// cutscene/world streaming without runaway thread counts. Explicit
 /// `LARP_DSTORAGE_WORKERS` / `DARNER_DSTORAGE_WORKERS` stays uncapped by RAM
 /// (`clamp(1, 64)`).
 fn memory_cap(ram_gib: Option<u64>) -> usize {
     match ram_gib {
-        Some(gb) if gb <= 24 => 10,
-        Some(gb) if gb <= 32 => 12,
-        Some(gb) if gb <= 64 => 16,
+        Some(gb) if gb <= 32 => 16,
+        Some(gb) if gb <= 64 => 20,
         Some(_) => 24,
-        None => 8,
+        None => 12,
     }
 }
 
@@ -1156,15 +1157,22 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         // faults into the guard like the title's own writes.
         // Opening title pages before file I/O leaves them exposed throughout
         // the disk wait, and reports a write even if no bytes could be read.
-        let bytes = if options & MEMORY_SOURCE == 0 {
-            let mut data = vec![0; size];
-            read_into(request, &mut data).map_err(|hr| fail(hr, "reading the plain source"))?;
-            Some(data)
-        } else { None };
+        if options & MEMORY_SOURCE == 0 {
+            return with_read_scratch(size, |data| {
+                read_into(request, data).map_err(|hr| fail(hr, "reading the plain source"))?;
+                stats::timed(Phase::Write, || {
+                    into_destination(request, into, size, |out| {
+                        out.copy_from_slice(data);
+                        Ok(size)
+                    })
+                })
+                .map(|()| Served::Plain)
+                .map_err(|hr| fail(hr, "copying"))
+            });
+        }
         return stats::timed(Phase::Write, || {
             into_destination(request, into, size, |out| {
-                if let Some(data) = &bytes { out.copy_from_slice(data); }
-                else { read_into(request, out)?; }
+                read_into(request, out)?;
                 Ok(size)
             })
         })
@@ -1180,9 +1188,10 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         let bytes = stored.bytes();
         if store::check() {
             let mut decoded = vec![0; size];
-            let n = unpacked_source(request, bc)
-                .and_then(|source| unpack(request, bc, tables, &source, &mut decoded))
-                .ok();
+            let n = with_unpacked_source(request, bc, |source| {
+                unpack(request, bc, tables, source, &mut decoded)
+            })
+            .ok();
             wanted.checked(request, bytes, n.map(|n| &decoded[..n]));
         }
         let n = bytes.len().min(size);
@@ -1194,15 +1203,16 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         })?;
         return Ok(Served::Stored);
     }
-    let source = unpacked_source(request, bc)?;
     let mut kept = None;
-    stats::timed(Phase::Write, || {
-        into_destination(request, into, size, |out| {
-            let n = unpack(request, bc, tables, &source, out)?;
-            if let Some(wanted) = &wanted {
-                kept = stats::timed(Phase::Store, || wanted.keep(&out[..n]));
-            }
-            Ok(n)
+    with_unpacked_source(request, bc, |source| {
+        stats::timed(Phase::Write, || {
+            into_destination(request, into, size, |out| {
+                let n = unpack(request, bc, tables, source, out)?;
+                if let Some(wanted) = &wanted {
+                    kept = stats::timed(Phase::Store, || wanted.keep(&out[..n]));
+                }
+                Ok(n)
+            })
         })
     })?;
     if let (Some(wanted), Some(kept)) = (wanted, kept) {
@@ -1230,17 +1240,64 @@ fn file_id(request: &Request) -> Option<&store::FileId> {
         .as_ref()
 }
 
-/// A compressed request's source as the last stage takes it: read, and
-/// with zlib before BCPack (the console's order) inflated.
-fn unpacked_source(request: &Request, bc: u8) -> Result<Cow<'static, [u8]>, HRESULT> {
-    let source = read_source(request).map_err(|hr| fail(request, hr, "reading the source"))?;
-    if bc != 0 && request.options & ZLIB != 0 {
-        let mut packed = vec![0; request.intermediate_size as usize];
-        let n = inflate(&source, &mut packed).map_err(|hr| fail(request, hr, "zlib"))?;
-        packed.truncate(n);
-        return Ok(Cow::Owned(packed));
+/// Largest per-worker read scratch buffer retained between requests.
+const READ_SCRATCH_RETAIN_CAP: usize = 4 << 20;
+
+/// Runs `f` with a writable `size`-byte slice backed by a reusable
+/// thread-local buffer, avoiding per-request heap allocation and zero-fill for
+/// requests up to [`READ_SCRATCH_RETAIN_CAP`]. Oversized buffers are dropped
+/// immediately after use so worker RSS stays bounded.
+fn with_read_scratch<R>(size: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
+    thread_local! {
+        static READ_SCRATCH: std::cell::RefCell<Vec<u8>> =
+            const { std::cell::RefCell::new(Vec::new()) };
     }
-    Ok(source)
+    struct Guard(Vec<u8>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let buf = std::mem::take(&mut self.0);
+            if buf.capacity() <= READ_SCRATCH_RETAIN_CAP {
+                let _ = READ_SCRATCH.try_with(|cell| {
+                    if let Ok(mut slot) = cell.try_borrow_mut()
+                        && buf.capacity() > slot.capacity()
+                    {
+                        *slot = buf;
+                    }
+                });
+            }
+        }
+    }
+    let mut buf = if size <= READ_SCRATCH_RETAIN_CAP {
+        READ_SCRATCH.with(|cell| {
+            cell.try_borrow_mut()
+                .map(|mut slot| std::mem::take(&mut *slot))
+                .unwrap_or_default()
+        })
+    } else {
+        Vec::new()
+    };
+    if buf.len() < size {
+        buf.resize(size, 0);
+    }
+    let mut guard = Guard(buf);
+    f(&mut guard.0[..size])
+}
+
+/// Passes a compressed request's source as the last stage takes it: read, and
+/// with zlib before BCPack (the console's order) inflated.
+fn with_unpacked_source<R>(
+    request: &Request,
+    bc: u8,
+    f: impl FnOnce(&[u8]) -> Result<R, HRESULT>,
+) -> Result<R, HRESULT> {
+    with_read_source(request, |source| {
+        if bc != 0 && request.options & ZLIB != 0 {
+            let mut packed = vec![0; request.intermediate_size as usize];
+            let n = inflate(source, &mut packed).map_err(|hr| fail(request, hr, "zlib"))?;
+            return f(&packed[..n]);
+        }
+        f(source)
+    })
 }
 
 /// The last stage into `out` (the destination's size): BCPack with
@@ -1329,19 +1386,25 @@ fn load_bcpack_tables() -> Result<Tables, String> {
     Tables::builtin().map_err(|e| format!("the built-in BCPack tables: {e}"))
 }
 
-/// A compressed request's source: borrowed from memory, or read from the
-/// file.
-fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
-    let _zone = larp_tracy::zone!("dstorage: read the source");
+/// Passes a compressed request's source to `f`: borrowed from memory, or read
+/// from the file into the thread-local scratch buffer.
+fn with_read_source<R>(
+    request: &Request,
+    f: impl FnOnce(&[u8]) -> Result<R, HRESULT>,
+) -> Result<R, HRESULT> {
     let size = request.source_size as usize;
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `size` bytes until completion.
         let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
-        return Ok(Cow::Borrowed(bytes));
+        return f(bytes);
     }
-    let mut bytes = vec![0; size];
-    read_into(request, &mut bytes)?;
-    Ok(Cow::Owned(bytes))
+    with_read_scratch(size, |bytes| {
+        {
+            let _zone = larp_tracy::zone!("dstorage: read the source");
+            read_into(request, bytes).map_err(|hr| fail(request, hr, "reading the source"))?;
+        }
+        f(bytes)
+    })
 }
 
 /// Fills `out` (the source size) from the request's file or memory.
@@ -1523,20 +1586,20 @@ mod queue_tests {
 
     #[test]
     fn dstorage_workers_are_capped_by_installed_memory() {
-        assert_eq!(dstorage_workers_for(Some(15), 16), 10);
-        assert_eq!(dstorage_workers_for(Some(16), 16), 10);
-        assert_eq!(dstorage_workers_for(Some(17), 16), 10);
-        assert_eq!(dstorage_workers_for(Some(23), 16), 10);
-        assert_eq!(dstorage_workers_for(Some(24), 16), 10);
-        assert_eq!(dstorage_workers_for(Some(25), 16), 12);
-        assert_eq!(dstorage_workers_for(Some(31), 24), 12);
-        assert_eq!(dstorage_workers_for(Some(32), 16), 12);
-        assert_eq!(dstorage_workers_for(Some(33), 32), 16);
-        assert_eq!(dstorage_workers_for(Some(63), 32), 16);
-        assert_eq!(dstorage_workers_for(Some(64), 32), 16);
+        assert_eq!(dstorage_workers_for(Some(15), 16), 16);
+        assert_eq!(dstorage_workers_for(Some(16), 16), 16);
+        assert_eq!(dstorage_workers_for(Some(17), 16), 16);
+        assert_eq!(dstorage_workers_for(Some(23), 16), 16);
+        assert_eq!(dstorage_workers_for(Some(24), 16), 16);
+        assert_eq!(dstorage_workers_for(Some(25), 16), 16);
+        assert_eq!(dstorage_workers_for(Some(31), 24), 16);
+        assert_eq!(dstorage_workers_for(Some(32), 16), 16);
+        assert_eq!(dstorage_workers_for(Some(33), 32), 20);
+        assert_eq!(dstorage_workers_for(Some(63), 32), 20);
+        assert_eq!(dstorage_workers_for(Some(64), 32), 20);
         assert_eq!(dstorage_workers_for(Some(65), 32), 24);
         assert_eq!(dstorage_workers_for(Some(128), 32), 24);
-        assert_eq!(dstorage_workers_for(None, 12), 8);
+        assert_eq!(dstorage_workers_for(None, 16), 12);
         assert_eq!(dstorage_workers_for(Some(32), 4), 4);
         assert_eq!(dstorage_workers_for(Some(16), 0), 1);
 
@@ -1550,6 +1613,35 @@ mod queue_tests {
         assert_eq!(parse_worker_priority(Some("low")), (-1, "below_normal"));
         assert_eq!(parse_worker_priority(Some("above_normal")), (1, "above_normal"));
         assert_eq!(parse_worker_priority(Some("high")), (1, "above_normal"));
+    }
+
+    #[test]
+    fn read_scratch_reuses_retained_allocation_and_drops_oversized() {
+        let first_ptr = with_read_scratch(64 << 10, |buf| {
+            assert_eq!(buf.len(), 64 << 10);
+            buf.fill(0xA5);
+            buf.as_ptr() as usize
+        });
+        let second_ptr = with_read_scratch(32 << 10, |buf| {
+            assert_eq!(buf.len(), 32 << 10);
+            buf.as_ptr() as usize
+        });
+        assert_eq!(first_ptr, second_ptr, "small reads should reuse the same retained buffer");
+
+        let oversized_ptr = with_read_scratch(READ_SCRATCH_RETAIN_CAP + 4096, |buf| {
+            assert_eq!(buf.len(), READ_SCRATCH_RETAIN_CAP + 4096);
+            buf.as_ptr() as usize
+        });
+        assert_ne!(oversized_ptr, first_ptr);
+
+        let after_ptr = with_read_scratch(16 << 10, |buf| {
+            assert_eq!(buf.len(), 16 << 10);
+            buf.as_ptr() as usize
+        });
+        assert_eq!(
+            after_ptr, first_ptr,
+            "oversized reads must not evict the retained thread-local scratch buffer"
+        );
     }
 
     fn test_lanes(staging: u64) -> Lanes {
