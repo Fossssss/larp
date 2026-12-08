@@ -65,7 +65,7 @@ unsafe extern "C" {
 /// Default size of a heap of the pools' on cards with ≥ 10 GiB dedicated VRAM.
 pub(crate) const BLOCK: u64 = 64 << 20;
 /// Active pool heap size for this run (16 MiB on < 7 GiB cards, 32 MiB on
-/// 7–10 GiB cards, 64 MiB on ≥ 10 GiB cards, or `LARP_TEXHEAP_BLOCK_MB`).
+/// 7–10 GiB cards, 64 MiB on ≥ 10 GiB cards).
 static BLOCK_BYTES: AtomicU64 = AtomicU64::new(BLOCK);
 
 /// Active heap block size of the streamed textures' D3D12MA pools, in bytes.
@@ -74,15 +74,7 @@ pub(crate) fn block_size() -> u64 {
     BLOCK_BYTES.load(Relaxed)
 }
 
-fn parse_block_override(value: Option<&str>) -> Option<u64> {
-    let mb: u64 = value?.trim().parse().ok()?;
-    Some(mb.clamp(8, 128) << 20)
-}
-
-fn block_size_for(override_bytes: Option<u64>, physical: u64) -> u64 {
-    if let Some(bytes) = override_bytes {
-        return bytes;
-    }
+const fn block_size_for(physical: u64) -> u64 {
     if physical > 0 && physical < (7 << 30) {
         16 << 20
     } else if physical > 0 && physical < (10 << 30) {
@@ -105,8 +97,7 @@ static ALLOCATOR: OnceLock<Option<Allocator>> = OnceLock::new();
 fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
     ALLOCATOR
         .get_or_init(|| {
-            let override_bytes = parse_block_override(std::env::var("LARP_TEXHEAP_BLOCK_MB").ok().as_deref());
-            let block = block_size_for(override_bytes, host.adapter_memory());
+            let block = block_size_for(host.adapter_memory());
             BLOCK_BYTES.store(block, Relaxed);
             // SAFETY: plain queries and object creation; the allocator
             // holds the device and the adapter it is given.
@@ -222,26 +213,14 @@ pub(crate) fn blocks() -> Option<[u64; 3]> {
 
 #[cfg(test)]
 mod tests {
-    use super::{BLOCK, block_size_for, parse_block_override};
+    use super::{BLOCK, block_size_for};
 
     #[test]
-    fn block_size_scales_down_on_low_vram_cards_and_respects_override() {
-        assert_eq!(block_size_for(None, 0), BLOCK);
-        assert_eq!(block_size_for(None, 12 << 30), 64 << 20);
-        assert_eq!(block_size_for(None, 10 << 30), 64 << 20);
-        assert_eq!(block_size_for(None, 8 << 30), 32 << 20);
-        assert_eq!(block_size_for(None, 6 << 30), 16 << 20);
-        assert_eq!(block_size_for(Some(24 << 20), 16 << 30), 24 << 20);
-        assert_eq!(block_size_for(Some(64 << 20), 6 << 30), 64 << 20);
-    }
-
-    #[test]
-    fn block_override_clamps_and_ignores_invalid_values() {
-        assert_eq!(parse_block_override(None), None);
-        assert_eq!(parse_block_override(Some("")), None);
-        assert_eq!(parse_block_override(Some("bad")), None);
-        assert_eq!(parse_block_override(Some("2")), Some(8 << 20));
-        assert_eq!(parse_block_override(Some(" 32 ")), Some(32 << 20));
-        assert_eq!(parse_block_override(Some("512")), Some(128 << 20));
+    fn block_size_scales_down_on_low_vram_cards() {
+        assert_eq!(block_size_for(0), BLOCK);
+        assert_eq!(block_size_for(12 << 30), 64 << 20);
+        assert_eq!(block_size_for(10 << 30), 64 << 20);
+        assert_eq!(block_size_for(8 << 30), 32 << 20);
+        assert_eq!(block_size_for(6 << 30), 16 << 20);
     }
 }

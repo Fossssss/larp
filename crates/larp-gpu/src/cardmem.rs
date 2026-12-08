@@ -252,10 +252,12 @@ const fn auto_drop_floor(physical: u64) -> u32 {
     if physical > 0 && physical < ULTRA_LOW_VRAM_PHYSICAL { 1 } else { 0 }
 }
 
-/// Whether a card with `physical` dedicated bytes and `budget` process budget
-/// qualifies for automatic texture detail scaling.
-const fn is_low_vram_for_auto_drop(physical: u64, budget: u64) -> bool {
-    (physical > 0 && physical < LOW_VRAM_PHYSICAL) || (budget > 0 && budget < LOW_VRAM_BUDGET)
+/// Whether a card with `physical` dedicated bytes and `card_budget` process
+/// card budget (`Figures::budget` = `min(DXGI system budget, --card-budget)`
+/// via [`ask`]; `--stream-budget` only configures `crate::pager` and never
+/// modifies `Figures::budget`) qualifies for automatic texture detail scaling.
+const fn is_low_vram_for_auto_drop(physical: u64, card_budget: u64) -> bool {
+    (physical > 0 && physical < LOW_VRAM_PHYSICAL) || (card_budget > 0 && card_budget < LOW_VRAM_BUDGET)
 }
 
 #[derive(Debug, Default)]
@@ -737,6 +739,36 @@ mod tests {
             t += AUTO_CHECK_EVERY + Duration::from_millis(1);
             assert_eq!(s.step(t, calm, 6 << 30, 0), None);
         }
+        assert_eq!(s.level, 1);
+    }
+
+    #[test]
+    fn large_card_stays_inactive_on_healthy_dxgi_budget_but_activates_on_low_card_budget() {
+        let mut s = AutoDrop::default();
+        let mut t = Instant::now();
+
+        // 16 GiB GPU with healthy 14 GiB DXGI process budget (e.g. even if the
+        // user sets an explicit low `--stream-budget 4096` in `pager`, which
+        // never alters `cardmem::Figures::budget`): AutoDrop must stay off
+        // despite stream-pool refusals.
+        let healthy = Figures { budget: 14 << 30, system: 14 << 30, used: 6 << 30 };
+        for _ in 0..5 {
+            assert_eq!(s.step(t, healthy, 16 << 30, AUTO_REFUSAL_THRESHOLD * 4), None);
+            t += AUTO_ESCALATE_COOLDOWN;
+        }
+        assert_eq!(s.level, 0);
+
+        // Same 16 GiB GPU under an explicit `--card-budget` of 7 GiB
+        // (`Figures::budget = min(system, --card-budget)`): AutoDrop activates.
+        let low_card_budget = Figures { budget: 7 << 30, system: 14 << 30, used: 6_900 << 20 };
+        for _ in 0..(AUTO_OVER_WINDOWS - 1) {
+            assert_eq!(s.step(t, low_card_budget, 16 << 30, 0), None);
+            t += AUTO_CHECK_EVERY;
+        }
+        assert_eq!(
+            s.step(t, low_card_budget, 16 << 30, 0),
+            Some((1, "sustained VRAM usage above target"))
+        );
         assert_eq!(s.level, 1);
     }
 }
